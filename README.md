@@ -8,7 +8,7 @@ A UI and workflow extension for [Pi](https://github.com/earendil-works/pi). It a
 - A footer with the directory, Git branch, session name, token use, cost, context use, model, thinking level, average output speed of recent replies, and extension status.
 - Small titles above tool calls, assistant replies, and thinking blocks. Built-in tool results and expand/collapse controls stay in place.
 - A **previous message** button above the fullscreen editor.
-- Fullscreen copy that joins transcript-wrapped lines while keeping intentional line breaks. In Herdr, selected text goes to the clipboard of the computer viewing the chat, including remote chats. No setting is needed.
+- Fullscreen copy that joins transcript-wrapped lines while keeping intentional line breaks. In Herdr (the terminal app or the desktop app), selected text goes to the clipboard of the computer viewing the chat, including remote chats. No setting is needed.
 - Automatic continuation after a subscription usage limit resets, with messages added while waiting included on resume. No settings or enable command.
 - A permission question before shell commands that can lose work for good or reach past the project: deleting files or discarding work, installing or updating software or packages that stay installed, or pushing to a remote, such as `rm`, `git reset --hard`, `npm install`, or `git push`. Run-once tools such as `npx` do not ask, and neither do deletes of throwaway files: temp and cache files, ignored scratch folders, and new files that the agent wrote. See [Destructive commands](#destructive-commands).
 
@@ -100,7 +100,7 @@ Then run `/reload` in Pi. Commit and push before switching computers. If `git pu
 
 ## Copy from a remote chat
 
-In Pi's fullscreen chat, select text and copy it as usual. Inside Herdr, apple-pi sends the selection through the terminal to the clipboard of the computer viewing the chat. It does not rely on SSH environment variables, which can be missing in persistent remote panes. This route is used in both local and remote Herdr panes; it does not write to the remote Mac's native clipboard.
+In Pi's fullscreen chat, select text and copy it as usual. Inside Herdr, apple-pi sends the selection through the terminal to the clipboard of the computer viewing the chat. It does not rely on SSH environment variables, which can be missing in persistent remote panes. This route is used in both local and remote Herdr panes; it does not write to the remote Mac's native clipboard. A Herdr pane is one with `HERDR_ENV=1` (the Herdr terminal app) or `HC_TERMINAL_ID` (the Herdr desktop app, whose terminals all run in herdr-core, on this machine or another).
 
 Paragraph formatting stays the same: transcript-wrapped lines are joined, while intentional line breaks, lists, tables, and code are preserved. Outside Herdr, Pi's usual clipboard route is unchanged. Closing the session or removing apple-pi restores Pi's normal copying. Pi's separate `/copy` or “copy last reply” action without a selection, and Claude's copy actions, are not changed.
 

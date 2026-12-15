@@ -859,7 +859,9 @@ function clipboardSequence(text) {
 }
 
 test("chat copy: Herdr sends the reflowed selection to the viewing computer, without touching the host clipboard", async () => {
-	for (const env of [{ HERDR_ENV: "1" }, { HERDR_ENV: "1", SSH_CONNECTION: "test" }]) {
+	// HERDR_ENV: the Herdr terminal app. HC_TERMINAL_ID: the Herdr desktop app's
+	// herdr-core terminals, local or on another machine, which set no HERDR_ENV.
+	for (const env of [{ HERDR_ENV: "1" }, { HERDR_ENV: "1", SSH_CONNECTION: "test" }, { HC_TERMINAL_ID: "t2j" }, { HC_TERMINAL_ID: "t7", SSH_CONNECTION: "test" }]) {
 		const { patchCopyReflow } = loadExtension({}, { status: 200 }, {}, env);
 		const { copyTui, nativeCopies, terminalWrites } = copyFixture();
 		patchCopyReflow(copyTui, () => 1);
@@ -870,7 +872,7 @@ test("chat copy: Herdr sends the reflowed selection to the viewing computer, wit
 });
 
 test("chat copy: outside Herdr, native copying and reflow stay unchanged", async () => {
-	for (const env of [{}, { HERDR_ENV: "0" }, { SSH_CONNECTION: "test" }]) {
+	for (const env of [{}, { HERDR_ENV: "0" }, { HC_TERMINAL_ID: "" }, { SSH_CONNECTION: "test" }]) {
 		const { patchCopyReflow } = loadExtension({}, { status: 200 }, {}, env);
 		const { copyTui, nativeCopies, terminalWrites } = copyFixture();
 		patchCopyReflow(copyTui, () => 1);

@@ -198,6 +198,16 @@ const COPY_PATCH = Symbol.for("apple-pi.copyPatch");
 // Same encoded-payload ceiling as Pi's built-in terminal clipboard writer.
 const MAX_CLIPBOARD_BASE64_LENGTH = 100_000;
 type CopySelection = (text: string) => Promise<boolean | string>;
+
+/**
+ * True in a terminal shown by Herdr. The Herdr terminal app sets HERDR_ENV=1.
+ * The Herdr desktop app runs every terminal in herdr-core, which sets
+ * HC_TERMINAL_ID (the terminal's address) instead, on local and remote
+ * machines alike. Both forward OSC 52 clipboard writes to the viewing computer.
+ */
+function insideHerdr(): boolean {
+	return process.env.HERDR_ENV === "1" || Boolean(process.env.HC_TERMINAL_ID);
+}
 // Plain object on purpose: Pi's forwarding Proxy returns every function
 // property as a fresh closure, but passes non-function values through, so this
 // state is readable and comparable even through the Proxy.
@@ -215,7 +225,8 @@ type CopyTui = {
  * Reflow text before the fullscreen TUI copies a selection. The pristine copy
  * function is kept under a global symbol, so a /reload replaces the wrapper
  * instead of stacking a new one on it. Copy never fails because of reflow:
- * any problem copies the text as selected. Herdr panes can lack SSH variables,
+ * any problem copies the text as selected. Herdr panes (the terminal app's and
+ * the desktop app's herdr-core terminals) can lack SSH variables,
  * so Pi may otherwise report success from writing only the remote clipboard.
  * Route selections through Herdr's terminal forwarding instead, for both local
  * and remote panes. Leave Pi's native route unchanged outside Herdr.
@@ -248,7 +259,7 @@ export function patchCopyReflow(tui: TUI, outputPad: () => number): () => void {
 		} catch {
 			// Copy the selection unchanged.
 		}
-		if (process.env.HERDR_ENV === "1") {
+		if (insideHerdr()) {
 			// OSC 52 is a clipboard-write request, not a shell command. Encoding
 			// the whole UTF-8 selection also keeps terminal controls inert.
 			const encoded = Buffer.from(copied, "utf8").toString("base64");
