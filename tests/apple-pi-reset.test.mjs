@@ -2100,14 +2100,16 @@ test("guard queue: concurrent calls settle in order with Pi's real extension sel
 	const second = run.call("bash", { command: "rm b" });
 	await settle();
 	assert.equal(run.asked.length, 1, "The second approval waits in the guard queue");
-	assert.match(blocked.at(-1)[1].message, /Command:\nrm a$/);
+	assert.match(blocked.at(-1)[1].message, /^Allow this command\?/);
+	assert.match(run.asked[0][0], /Command:\nrm a$/);
 	assert.equal(added.length, 1);
 	const firstSelector = added[0];
 	firstSelector.handleInput("\n"); // Yes
 	assert.equal(await first, undefined, "The first command is allowed");
 	await settle();
 	assert.equal(run.asked.length, 2, "The next approval opens after the first settles");
-	assert.match(blocked.at(-1)[1].message, /Command:\nrm b$/);
+	assert.match(blocked.at(-1)[1].message, /^Allow this command\?/);
+	assert.match(run.asked[1][0], /Command:\nrm b$/);
 	assert.equal(added.length, 1);
 	assert.notEqual(added[0], firstSelector);
 	added[0].handleInput("j"); // No
