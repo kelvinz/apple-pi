@@ -1250,7 +1250,7 @@ export function throwawayFiles(cwd: string, created: ReadonlySet<string>, roots?
 /** Why a shell command needs the user's permission, or undefined when it does not. */
 export function destructiveReason(command: string, files?: GuardFiles): string | undefined {
 	// The config decides what runs unasked, so changing it asks.
-	if (command.includes(GUARD_CONFIG)) return CONFIG_CHANGE;
+	if (command.includes(GUARD_CONFIG) && !(files && /^\s*cat\s+(?:--\s+)?[~\w./-]*apple-pi\.json\s*$/.test(command))) return CONFIG_CHANGE;
 	const reason = commandReason(command);
 	return reason && files ? commandReason(withoutThrowawayDeletes(command, files)) : reason;
 }

@@ -145,7 +145,7 @@ An `rm` or `unlink` in the `bash` tool runs without a question when every file o
 
 - a new file that the agent made with the `write` tool in this session, such as a test fixture it deletes after one run.
 
-A folder that Git ignores is not enough by itself: projects also ignore `.env`, notes, and exports that you cannot get back. A file that Git tracks always asks, even inside a scratch folder, because it can hold edits that you have not committed. Changing `~/.pi/agent/apple-pi.json` with `write`, `edit`, or a shell command that names `apple-pi.json` asks first, because the file decides what runs unasked. A command that only reads it, such as `cat ~/.pi/agent/apple-pi.json`, asks too.
+A folder that Git ignores is not enough by itself: projects also ignore `.env`, notes, and exports that you cannot get back. A file that Git tracks always asks, even inside a scratch folder, because it can hold edits that you have not committed. Changing `~/.pi/agent/apple-pi.json` with `write`, `edit`, or a shell command that names `apple-pi.json` asks first, because the file decides what runs unasked. A simple Bash read such as `cat ~/.pi/agent/apple-pi.json` runs unasked.
 
 Creating temporary files normally runs unasked. The guard still checks heredoc contents because a command can write a script and run it in the same call. Bash cleanup also runs unasked for quoted paths like `"$TMPDIR/report.txt"` and for the exact quoted result of an initial `mktemp` or `mktemp -d` assignment, as in `f=$(mktemp) && echo test > "$f" && rm "$f"`. The guard stops trusting variables when another command could change them.
 

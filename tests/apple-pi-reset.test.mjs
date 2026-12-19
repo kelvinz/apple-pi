@@ -1608,6 +1608,7 @@ test("guard: temp creation and cleanup skip prompts while destructive scripts st
 		't=$(mktemp) && echo test > "$t" && rm "$t"', 'd=$(mktemp -d); rm -rf "${d}"',
 		'touch "$TMPDIR/a"; unlink "$TMPDIR/a"', 'rm "${TMPDIR}/test file"',
 		"cat > /tmp/test.sh <<'EOF'\necho hello\nEOF\nrm /tmp/test.sh",
+		"cat ~/.pi/agent/apple-pi.json",
 	]) assert.equal(destructiveReason(command, fakeFiles()), undefined, command);
 	for (const command of [
 		't=$(mktemp -d); mv src "$t"; rm -rf "$t"',
@@ -1618,7 +1619,7 @@ test("guard: temp creation and cleanup skip prompts while destructive scripts st
 		't=$(mktemp); t=work; rm "$t"', 't=$(mktemp); rm "$t" work', 't=$(mktemp); rm "$t.bak"',
 		'TMPDIR=/home; rm "$TMPDIR/a"', 'rm "$TMPDIR/../work"', 'rm "$TMPDIR/"',
 		"cat > /tmp/test.sh <<'EOF'\nrm work\nEOF\ngit push", "cat >/tmp/x <<EOF\n$(rm work)\nEOF",
-		"cat <<'EOF' | bash\nrm work\nEOF",
+		"cat <<'EOF' | bash\nrm work\nEOF", "cat ~/.pi/agent/apple-pi.json > apple-pi.json",
 	]) assert.ok(destructiveReason(command, fakeFiles()), command);
 });
 
