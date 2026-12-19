@@ -834,7 +834,7 @@ export type IgnoredFolder = { top: string; folder: string };
 // `glob` is where the first unquoted `*`, `?`, or `[` is in `text`, or -1.
 // `literal` is false when the shell would change the word: variables, command
 // output, or braces. `tilde` is an unquoted `~` at the start.
-type ShellWord = { text: string; literal: boolean; glob: number; tilde: boolean };
+type ShellWord = { raw: string; text: string; literal: boolean; glob: number; tilde: boolean };
 // `next` is the separator after the command; "group" marks a bracket.
 type ShellCommand = { start: number; end: number; words: ShellWord[]; depth: number; next: string };
 
@@ -936,7 +936,7 @@ function parseShell(src: string): ShellCommand[] | undefined {
 			}
 		}
 		// `~"/x"` is not expanded: the `~` must end at an unquoted slash or the word's end.
-		return { text, literal, glob, tilde: src[begin] === "~" && (begin + 1 === i || src[begin + 1] === "/") };
+		return { raw: src.slice(begin, i), text, literal, glob, tilde: src[begin] === "~" && (begin + 1 === i || src[begin + 1] === "/") };
 	};
 	const readRedirect = (): boolean => {
 		const op = /^(&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/.exec(src.slice(i))![0];
@@ -1036,7 +1036,7 @@ function throwawayTarget(word: ShellWord, cwd: string | undefined, files: GuardF
 	return files.throwaway(word.text.endsWith("/") ? files.real(path) : join(files.real(dirname(path)), basename(path)));
 }
 
-function throwawayDelete(words: ShellWord[], cwd: string | undefined, files: GuardFiles): boolean {
+function throwawayDelete(words: ShellWord[], cwd: string | undefined, files: GuardFiles, tempVar?: string, tmpDir?: string): boolean {
 	const [program, ...args] = words;
 	if (!program.literal || program.glob >= 0 || !DELETERS.has(program.text.split("/").pop()!)) return false;
 	const targets: ShellWord[] = [];
@@ -1045,7 +1045,13 @@ function throwawayDelete(words: ShellWord[], cwd: string | undefined, files: Gua
 		if (options && word.text === "--") options = false;
 		else if (!(options && word.literal && /^-./.test(word.text))) targets.push(word);
 	}
-	return targets.length > 0 && targets.every(word => throwawayTarget(word, cwd, files));
+	return targets.length > 0 && targets.every(word => {
+		if (word.literal) return throwawayTarget(word, cwd, files);
+		// Only the exact quoted result of mktemp. A suffix could name another file.
+		if (tempVar && (word.raw === '"$' + tempVar + '"' || word.raw === '"${' + tempVar + '}"')) return true;
+		const child = /^"(?:\$TMPDIR|\$\{TMPDIR\})(\/[-a-zA-Z0-9_./ ]+)"$/.exec(word.raw);
+		return !!tmpDir && !!child && throwawayTarget({ ...word, literal: true, text: tmpDir + child[1] }, cwd, files);
+	});
 }
 
 // The folder after this command, or undefined when it is not known for certain.
@@ -1070,14 +1076,33 @@ function withoutThrowawayDeletes(command: string, files: GuardFiles): string {
 	const spans: [number, number][] = [];
 	let cwd: string | undefined = files.cwd;
 	let previous = "";
+	let tmpDir = process.env.TMPDIR;
+	if (!tmpDir || !isAbsolute(tmpDir) || !files.tempRoot(files.real(tmpDir))) tmpDir = undefined;
+	let tempVar: string | undefined;
 	for (const cmd of commands) {
 		if (!cmd.words.length) {
+			tmpDir = tempVar = undefined;
 			// After a bracket, the folder depends on what ran inside it.
 			cwd = undefined;
 			previous = cmd.next;
 			continue;
 		}
-		if (cmd.depth === 0 && throwawayDelete(cmd.words, cwd, files)) spans.push([cmd.start, cmd.end]);
+		const source = command.slice(cmd.start, cmd.end);
+		// Redirects can run their own commands, even when every target is temporary.
+		if (cmd.depth === 0 && !/`|[$<>]\(/.test(source) && throwawayDelete(cmd.words, cwd, files, tempVar, tmpDir)) {
+			spans.push([cmd.start, cmd.end]);
+		}
+		// Trust only an unconditional initial assignment. Stop tracking across
+		// shell builtins, assignments or expansions that could change the value.
+		// Exclude shell-managed names like _ (the previous command's last argument).
+		const assignment = /^([a-z]\w*|(?:TMP|TEMP)\w*)=\$\(mktemp(?: -d)?\)$/.exec(source);
+		if (cmd === commands[0] && assignment && [";", "\n", "&&"].includes(cmd.next)) {
+			tempVar = assignment[1];
+			if (tempVar === "TMPDIR") tmpDir = undefined;
+		} else if (!/^(?:cat|echo|touch|ls|node|python3?|rm|unlink|mkdir|wc|cp|tee)\s/.test(source)
+			|| /[`]|\$[({]|<<|\w+=/.test(source)) {
+			tmpDir = tempVar = undefined;
+		}
 		cwd = nextCwd(cmd, cwd, previous, files);
 		previous = cmd.next;
 	}

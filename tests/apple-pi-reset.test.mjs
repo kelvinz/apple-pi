@@ -1602,6 +1602,26 @@ test("guard: deletes of throwaway files run unasked", () => {
 	]) assert.equal(destructiveReason(command, fakeFiles()), undefined, command);
 });
 
+test("guard: temp creation and cleanup skip prompts while destructive scripts still ask", () => {
+	const { destructiveReason } = loadExtension({}, undefined, {}, { TMPDIR: "/tmp" });
+	for (const command of [
+		't=$(mktemp) && echo test > "$t" && rm "$t"', 'd=$(mktemp -d); rm -rf "${d}"',
+		'touch "$TMPDIR/a"; unlink "$TMPDIR/a"', 'rm "${TMPDIR}/test file"',
+		"cat > /tmp/test.sh <<'EOF'\necho hello\nEOF\nrm /tmp/test.sh",
+	]) assert.equal(destructiveReason(command, fakeFiles()), undefined, command);
+	for (const command of [
+		't=$(mktemp -d); mv src "$t"; rm -rf "$t"',
+		"cat > /tmp/t.sh <<'EOF'\nrm -rf ~/work\ngit push --force\nEOF\nbash /tmp/t.sh",
+		"cat > /tmp/t.sh <<'EOF'\nrm work\nEOF\nchmod +x /tmp/t.sh && /tmp/t.sh",
+		"cat > .git/hooks/pre-commit <<'EOF'\nrm -rf ~\nEOF",
+		'_=$(mktemp); echo work; rm "$_"', 'SECONDS=$(mktemp); rm "$SECONDS"',
+		't=$(mktemp); t=work; rm "$t"', 't=$(mktemp); rm "$t" work', 't=$(mktemp); rm "$t.bak"',
+		'TMPDIR=/home; rm "$TMPDIR/a"', 'rm "$TMPDIR/../work"', 'rm "$TMPDIR/"',
+		"cat > /tmp/test.sh <<'EOF'\nrm work\nEOF\ngit push", "cat >/tmp/x <<EOF\n$(rm work)\nEOF",
+		"cat <<'EOF' | bash\nrm work\nEOF",
+	]) assert.ok(destructiveReason(command, fakeFiles()), command);
+});
+
 test("guard: deletes that might reach past throwaway files still ask", () => {
 	const { destructiveReason } = loadExtension();
 	for (const command of [
@@ -1610,7 +1630,7 @@ test("guard: deletes that might reach past throwaway files still ask", () => {
 		"rm -rf /tmp/x*/", "rm -rf verify-scratch/*/x", "rm {/tmp/a,src}", "rm ~bob/x", "rm -f",
 		"rm -rf /tmp/.*", "rm -rf /tmp/[a-z]*", "rm -rf /tmp/?*", "rm -rf ~\"/.cache/x\"",
 		// What the shell would delete is not known from the text.
-		"rm $OUT", "rm /tmp/$(whoami)", "rm \"/tmp/$X\"", "rm `cat list`",
+		"rm /tmp/x >$(rm work)", "rm $OUT", "rm /tmp/$(whoami)", "rm \"/tmp/$X\"", "rm `cat list`",
 		// The folder is not known for certain.
 		"cd /gone; rm -rf verify-scratch/x", "cd /gone && rm verify-scratch/x", "false || cd /proj && rm verify-scratch/x",
 		"cd /tmp | rm verify-scratch/x", "eval \"cd /src\"; rm -rf verify-scratch", "source env.sh; rm -rf verify-scratch",
@@ -1633,11 +1653,11 @@ test("guard: real files: ignored scratch folders, configured folders, and new fi
 		const sh = (...args) => execFileSync("git", ["-C", root, ...args], { stdio: "ignore" });
 		const write = (path, text = "x") => { realFs.mkdirSync(join(root, path, ".."), { recursive: true }); realFs.writeFileSync(join(root, path), text); };
 		sh("init", "-q");
-		write(".gitignore", "/verify-evidence/\n/out-scratch/\n/tasks\n/exports/\n");
-		for (const path of ["verify-evidence/f-35/a.png", "verify-evidence/f-35/requests.json", "out-scratch/x.mjs", "tasks/context.md", "exports/survey.csv", "src/app.ts", "src/tmp/kept.ts", "forced-scratch/keep"]) write(path);
+		write(".gitignore", "/dist/\n/node_modules/\n/.next/\n/verify-evidence/\n/out-scratch/\n/tasks\n/exports/\n");
+		for (const path of ["dist/a", "node_modules/pkg/a", ".next/keep", "src/dist/a", "verify-evidence/f-35/a.png", "verify-evidence/f-35/requests.json", "out-scratch/x.mjs", "tasks/context.md", "exports/survey.csv", "src/app.ts", "src/tmp/kept.ts", "forced-scratch/keep"]) write(path);
 		write("forced-scratch/.gitignore", "*\n");
 		sh("add", ".gitignore", "src/app.ts", "src/tmp/kept.ts");
-		sh("add", "-f", "forced-scratch/keep");
+		sh("add", "-f", "forced-scratch/keep", ".next/keep");
 		realFs.symlinkSync(join(root, "src"), join(root, "verify-evidence", "link"));
 		// Only the entry for this project counts, and only safe relative folders in it.
 		const config = { throwaway: { [root]: ["verify-evidence/", "../outside", "/abs"], "/other": ["exports"], "relative": ["exports"] } };
@@ -1650,7 +1670,7 @@ test("guard: real files: ignored scratch folders, configured folders, and new fi
 		]) assert.equal(destructiveReason(command, files), undefined, command);
 		for (const command of [
 			// Ignored, but neither scratch-named nor configured.
-			"rm tasks/context.md", "rm -rf exports",
+			"rm tasks/context.md", "rm -rf exports", "rm -rf .next", "rm -rf src/dist", "rm -rf dist", "rm node_modules/pkg/a",
 			// Tracked, even inside an ignored or scratch-named folder.
 			"rm src/app.ts", "rm -rf src/tmp", "rm -rf forced-scratch",
 			// The symlink's target, not the link.
