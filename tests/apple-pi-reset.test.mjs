@@ -1184,6 +1184,22 @@ test("copy cleanup: another extension's replacement survives cleanup on a raw TU
 	assert.deepEqual(nativeCopies, ["aaaa bbbb cccc dddd eeee"], "Its chain through apple-pi's wrapper still works");
 });
 
+test("copy cleanup: reinstall wraps the current clipboard callback if it changed between sessions", async () => {
+	const { patchCopyReflow } = loadExtension();
+	const { copyTui, nativeCopies } = copyFixture();
+	const cleanup = patchCopyReflow(copyTui, () => 1);
+	cleanup();
+	const copies = [];
+	const replacement = async text => { copies.push(text); return true; };
+	copyTui.copySelection = replacement;
+	const reset = patchCopyReflow(copyTui, () => 1);
+	await copyTui.copySelection(" aaaa bbbb cccc dddd\n eeee");
+	reset();
+	assert.deepEqual(copies, ["aaaa bbbb cccc dddd eeee"]);
+	assert.deepEqual(nativeCopies, []);
+	assert.equal(copyTui.copySelection, replacement);
+});
+
 test("copy cleanup: unsupported layouts return a no-op cleanup", () => {
 	const { patchCopyReflow } = loadExtension({}, { status: 200 }, {}, {});
 	const copyTui = { terminal: { write() {} } };

@@ -235,7 +235,7 @@ function insideHerdr(): boolean {
 // Plain object on purpose: Pi's forwarding Proxy returns every function
 // property as a fresh closure, but passes non-function values through, so this
 // state is readable and comparable even through the Proxy.
-type CopyPatchState = { token: object; original: CopySelection; receiver: unknown; wrapper: CopySelection; identityHolds: boolean };
+type CopyPatchState = { original: CopySelection };
 // Pi exposes no public copy hook. These fields exist on the fullscreen TUI only.
 type CopyTui = {
 	copySelection?: CopySelection;
@@ -269,9 +269,8 @@ export function patchCopyReflow(tui: TUI, outputPad: () => number): () => void {
 	const previous = t[COPY_PATCH];
 	const original = previous?.original ?? t[ORIGINAL_COPY] ?? t.copySelection;
 	if (typeof original !== "function") return () => {};
-	const receiver = t;
-	const state: CopyPatchState = { token: {}, original, receiver, wrapper: undefined!, identityHolds: false };
-	state.wrapper = async text => {
+	const state: CopyPatchState = { original };
+	const wrapper: CopySelection = async text => {
 		let copied = text;
 		try {
 			// Only selections in a scroll view (the transcript) have a known wrap width.
@@ -301,14 +300,14 @@ export function patchCopyReflow(tui: TUI, outputPad: () => number): () => void {
 			}
 		}
 		// Keep the original callback's receiver, not this wrapper's caller's.
-		return original.call(receiver, copied);
+		return original.call(t, copied);
 	};
 	t[COPY_PATCH] = state;
 	t[ORIGINAL_COPY] = original;
-	t.copySelection = state.wrapper;
+	t.copySelection = wrapper;
 	// A raw TUI reads the installed function back unchanged; Pi's forwarding
 	// Proxy returns a fresh closure for every function read.
-	state.identityHolds = t.copySelection === state.wrapper;
+	const identityHolds = t.copySelection === wrapper;
 	let done = false;
 	return () => {
 		if (done) return;
@@ -316,10 +315,12 @@ export function patchCopyReflow(tui: TUI, outputPad: () => number): () => void {
 		// A newer apple-pi installation owns the callback now: leave it alone.
 		if (t[COPY_PATCH] !== state) return;
 		t[COPY_PATCH] = undefined;
-		if (state.identityHolds) {
+		// The next session may have a different clipboard callback.
+		t[ORIGINAL_COPY] = undefined;
+		if (identityHolds) {
 			// Raw TUI: restore only while our wrapper is still the installed
 			// callback, so another extension's replacement survives our cleanup.
-			if (t.copySelection === state.wrapper) t.copySelection = original;
+			if (t.copySelection === wrapper) t.copySelection = original;
 		} else {
 			// Forwarding Proxy: function identity cannot be compared there. The
 			// patch state above says apple-pi still owns the slot; widget
