@@ -39,7 +39,7 @@ function loadExtension(responses = {}, state = { status: 200 }, clock = {}, env 
 	const fileReads = [];
 	const piModule = {
 		getAgentDir: () => "/mock-agent",
-		UserMessageComponent: class {},
+		UserMessageComponent: state.UserMessageComponent ?? class {},
 	};
 	runInNewContext(compiled, {
 		exports,
@@ -939,6 +939,48 @@ function copyFixture() {
 	};
 	return { copyTui, nativeCopies, terminalWrites };
 }
+
+test("previous message: Pi's fullscreen layout jumps to the nearest fully hidden prompt and skips later rows", async () => {
+	const interactive = new URL("./dist/modes/interactive/", pathToFileURL(realpathSync(installedPackage)));
+	const { initTheme } = await import(new URL("theme/theme.js", interactive));
+	initTheme("system");
+	const { UserMessageComponent } = await import(new URL("components/user-message.js", interactive));
+	const { createChatViewport } = await import(new URL("chat-viewport.js", interactive));
+	const { renderLayoutFrame } = await import(new URL("./layout.js", pathToFileURL(requirePi.resolve("@earendil-works/pi-tui"))));
+	const { createPreviousMessageWidget } = loadExtension({}, { UserMessageComponent });
+	const width = 48;
+	const document = new tui.Container();
+	const chat = new tui.Container();
+	document.addChild(new tui.Spacer(2));
+	document.addChild(chat);
+	const starts = [];
+	for (const message of ["first", "a long question ".repeat(8), "partly visible"]) {
+		starts.push(document.render(width).length);
+		chat.addChild(new UserMessageComponent(message));
+		chat.addChild(new tui.Spacer(3));
+	}
+	let laterRenders = 0;
+	chat.addChild({ render() { laterRenders++; return Array(30).fill("reply"); }, invalidate() {} });
+	const { root, transcript } = createChatViewport({
+		document, pendingMessages: new tui.Container(), status: new tui.Container(),
+		editor: new tui.Spacer(3), footer: new tui.Container(), scrollbar: "hidden",
+	});
+	const currentLayout = renderLayoutFrame(root, width, 14, () => {});
+	transcript.scrollTo(starts[2] + 1);
+	laterRenders = 0;
+	const screen = { mode: "fullscreen", currentLayout, requestRender() {} };
+	const widget = createPreviousMessageWidget(screen, plainTheme, () => assert.fail("Unsupported layout"));
+	assert.match(widget.render(width)[0], /previous message/);
+	const click = { type: "click", x: width - 3, y: 0, button: "left" };
+	assert.equal(widget.handleMouse({ ...click, x: 0 }), undefined);
+	assert.equal(widget.handleMouse({ ...click, type: "press" }).handled, true);
+	assert.equal(transcript.scrollTop, starts[2] + 1);
+	for (const target of [starts[1], starts[0], starts[0]]) {
+		assert.equal(widget.handleMouse(click).handled, true);
+		assert.equal(transcript.scrollTop, target);
+	}
+	assert.equal(laterRenders, 0);
+});
 
 function clipboardSequence(text) {
 	// Independent wire-format expectation, including UTF-8 before base64.

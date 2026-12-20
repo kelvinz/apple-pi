@@ -354,7 +354,11 @@ export function createPreviousMessageWidget(tui: TUI, theme: Theme, onUnavailabl
 			// message/tool components so nested content cannot become a target.
 			if (component.constructor === Container) {
 				let next = row;
-				for (const child of (component as Container).children) next += visit(child, next);
+				for (const child of (component as Container).children) {
+					// Only messages entirely above the viewport can be targets.
+					if (next >= scroll.scrollTop) break;
+					next += visit(child, next);
+				}
 				return next - row;
 			}
 			const height = component.render(document.rect.width).length;
