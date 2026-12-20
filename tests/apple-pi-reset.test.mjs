@@ -1854,6 +1854,14 @@ test("guard: summarises the whole command with the current model and no tools", 
 	assert.ok(request.options.maxTokens <= 1024);
 });
 
+test("guard: the question makes terminal controls visible and keeps command line breaks", async () => {
+	const run = guardRun({ answer: "No" });
+	const command = "echo test\nrm 'report\r\x1b[0m.txt'";
+	assert.equal((await run.call("bash", { command })).block, true);
+	assert.ok(run.asked[0][0].endsWith("echo test\nrm 'report\\u000d\\u001b[0m.txt'"));
+	assert.equal(JSON.parse(run.summaries[0].context.messages[0].content).command, command);
+});
+
 test("guard: failed or incomplete summaries do not become approval or a misleading fallback", async () => {
 	for (const options of [
 		{ summaryError: new Error("offline") }, { summary: "" }, { stopReason: "length" },

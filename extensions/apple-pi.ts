@@ -112,6 +112,14 @@ const WARNING_MESSAGES: Record<WarningCategory, string> = {
 	registration: "apple-pi registration unavailable",
 };
 
+// Show control characters as text before passing untrusted paths or commands
+// to the terminal. Only multi-line shell previews keep their line breaks.
+function escapeControls(text: string, multiline = false): string {
+	return text.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, char =>
+		multiline && char === "\n" ? char : `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+
 // The share of a window's allowance that is left when you spend it evenly: the
 // time until the reset over the window's length, from 0 to 1. Rows without a
 // future reset or a known length have no pace to compare with.
@@ -1338,7 +1346,7 @@ async function summarizeCommand(command: string, shell: string, risk: string, ct
 		if (result.stopReason !== "stop" || signal.aborted) return unavailable;
 		const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim();
 		// Never show partial output or terminal control sequences as an explanation.
-		if (!text || text.length > 2400 || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return unavailable;
+		if (!text || text.length > 2400 || escapeControls(text, true) !== text) return unavailable;
 		return text;
 	} catch {
 		return unavailable;
@@ -1433,7 +1441,7 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 		const remember = suggestion && files && `Yes, and don't ask again for ${suggestion.map(({ top, folder }) => {
 			const path = join(top, folder);
 			const rel = relative(files!.real(files!.cwd), path);
-			return (rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : path) + "/";
+			return escapeControls(rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : path) + "/";
 		}).join(", ")}`;
 		// This run's signal, read once: the live ctx can point at a newer run by
 		// the time a queued question finally opens.
@@ -1459,7 +1467,7 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 					try {
 						const summary = await summarizeCommand(command, event.toolName, reason, ctx);
 						if (job.stale()) return declined;
-						const message = `Allow this command?\n\n${summary}\n\nCommand:\n${command}`;
+						const message = `Allow this command?\n\n${summary}\n\nCommand:\n${escapeControls(command, true)}`;
 						const choice = await ctx.ui.select(message, remember ? ["Yes", remember, "No", "Type a reply"] : ["Yes", "No", "Type a reply"], { signal });
 						if (job.stale()) return declined;
 						if (choice === "Yes") return undefined;
@@ -1565,9 +1573,7 @@ export default function (pi: ExtensionAPI) {
 	// Footer values are plain external text until they are styled. Keep line
 	// separators as spaces, and make other terminal controls visible.
 	function plainFooterText(text: string): string {
-		return text
-			.replace(/[\r\n\t\u2028\u2029]/g, " ")
-			.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+		return escapeControls(text.replace(/[\r\n\t\u2028\u2029]/g, " "));
 	}
 
 	// Reset stamps arrive in seconds from some windows and milliseconds from
@@ -2210,9 +2216,7 @@ export default function (pi: ExtensionAPI) {
 	function safeToolTarget(args: ToolCallArgs): string {
 		const partial = args as PartialToolArgs | null | undefined;
 		const path = partial?.path ?? partial?.file_path;
-		return typeof path === "string" && path.length > 0
-			? path.replace(/[\x00-\x1f\x7f-\x9f]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
-			: "";
+		return typeof path === "string" ? escapeControls(path) : "";
 	}
 
 	// A renderer resolver, not a tool registration: whichever tool Pi has
