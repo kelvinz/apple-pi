@@ -1936,9 +1936,8 @@ export default function (pi: ExtensionAPI) {
 			cost += num(u.cost?.total) ?? 0;
 		};
 		for (const entry of ctx.sessionManager.getEntries()) {
-			// Compacting and summarising a branch also cost tokens, and pi's own
-			// footer counts them.
-			if (entry.type === "compaction" || entry.type === "branch_summary") add(entry.usage);
+			// Pi records some work separately, including cache warming and subagents.
+			if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") add(entry.usage);
 			// Tool results carry the tokens tools spent on their own LLM calls.
 			else if (entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult"))
 				add(entry.message.usage);

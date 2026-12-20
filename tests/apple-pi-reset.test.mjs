@@ -782,6 +782,11 @@ test("tokens and cost follow each turn without waiting for the run to settle", a
 	const text = plainText(footer);
 	assert.ok(text.includes("1.5k tokens used"));
 	assert.ok(text.includes("$0.50"));
+	entries.push({ type: "usage", kind: "cache_warm", usage: { totalTokens: 250, cost: { total: 0.15 } } });
+	entries.push({ type: "message", message: { role: "toolResult", usage: { totalTokens: 250, cost: { total: 0.25 } } } });
+	await events.get("agent_settled")({}, ctx);
+	assert.match(plainText(footer), /2k tokens used/);
+	assert.match(plainText(footer), /\$0\.90/);
 });
 
 test("usage refreshes on sent messages and during a run, at most once a minute", async () => {

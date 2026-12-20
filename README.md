@@ -165,7 +165,7 @@ This check cannot find every command that can cause data loss or an unwanted ins
 
 ## Usage and checks
 
-The footer fetches usage at session start. It refreshes when you send a message, after each turn, when the agent settles and when the model changes, at most once a minute per provider. The countdown updates whenever the footer renders.
+The footer fetches usage at session start. It refreshes when you send a message, after each turn, when the agent settles and when the model changes, at most once a minute per provider. The countdown updates whenever the footer renders. Session totals include separate usage records from Pi, such as cache warming and subagent work.
 
 `/usage` forces a refresh and tells you whether the data is current, stale or unavailable. The ten-second timeout covers credential lookup and the request. If the provider fails or returns unusable data, the footer labels the last good numbers as stale. A missing login or an explicit empty result clears the old numbers. Closing Pi cancels the refresh and clears the session cache.
 
