@@ -57,6 +57,7 @@ import { fileURLToPath } from "node:url";
 const MIN_FETCH_GAP_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 10 * 1000;
 const TOKEN_EXPIRED_NOTE = "token expired — run /login";
+const INVALID_USAGE_NOTE = "invalid usage response";
 const CODEX_CLI_SETUP_NOTE = "Codex CLI quota needs codex login · https://chatgpt.com/settings/usage";
 // The CLI refreshes its own token on use; apple-pi never does.
 const CODEX_CLI_EXPIRED_NOTE = "token expired — use codex or run codex login";
@@ -1591,6 +1592,7 @@ export default function (pi: ExtensionAPI) {
 	const cache = new Map<string, ProviderStatus>();
 	const lastFetch = new Map<string, number>();
 	const inFlight = new Map<string, Promise<boolean>>();
+	let usageSession = new AbortController();
 	// Set when the footer is installed. New plan data arrives after the frame
 	// that asked for it, so the screen needs a nudge to show it.
 	let requestRender: () => void = () => {};
@@ -1643,10 +1645,6 @@ export default function (pi: ExtensionAPI) {
 	// ---------- text helpers ----------
 
 	const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-
-	// Anything can be thrown, including values with no `message` and no useful
-	// `toString`, so the text is taken defensively.
-	const errText = (e: unknown): string => (e instanceof Error && e.message ? e.message : String(e));
 
 	// Footer values are plain external text until they are styled. Keep line
 	// separators as spaces, and make other terminal controls visible.
@@ -1715,25 +1713,25 @@ export default function (pi: ExtensionAPI) {
 
 	// One request shape for both providers: same timeout, same JSON accept, and
 	// the same two failure notes. A response with no `json` carries a `note`.
-	async function getJson(url: string, headers: Record<string, string>, unauthorizedNote = TOKEN_EXPIRED_NOTE): Promise<{ json?: any; note?: string }> {
+	async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, unauthorizedNote = TOKEN_EXPIRED_NOTE): Promise<{ json?: any; note?: string }> {
 		const res = await fetch(url, {
 			headers: { accept: "application/json", ...headers },
-			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+			signal,
 		});
 		if (!res.ok) return { note: res.status === 401 ? unauthorizedNote : `error ${res.status}` };
 		return { json: await res.json() };
 	}
 
-	async function fetchZai(key: string): Promise<ProviderStatus> {
+	async function fetchZai(key: string, signal: AbortSignal): Promise<ProviderStatus> {
 		const { json, note } = await getJson("https://api.z.ai/api/monitor/usage/quota/limit", {
 			authorization: `Bearer ${key}`,
-		});
-		if (!json) return { rows: [], note };
-		const data = json?.data ?? {};
-		const limits: any[] = Array.isArray(data.limits) ? data.limits : [];
+		}, signal);
+		if (note) return { rows: [], note };
+		const data = json?.data;
+		if (!Array.isArray(data?.limits)) return { rows: [], note: INVALID_USAGE_NOTE };
 		const rows: Row[] = [];
 		const seen = new Map<string, number>();
-		for (const l of limits) {
+		for (const l of data.limits) {
 			// Side-tool quota (search/zread), not the plan limit. The TOKENS_LIMIT row
 			// that survives carries its own `nextResetTime`, but only once the window
 			// is live: Z.ai's 5-hour window rolls from first use, so an idle window
@@ -1779,14 +1777,17 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	async function fetchCodex(access: string, accountId?: string, unauthorizedNote = TOKEN_EXPIRED_NOTE): Promise<ProviderStatus> {
+	async function fetchCodex(access: string, signal: AbortSignal, accountId?: string, unauthorizedNote = TOKEN_EXPIRED_NOTE): Promise<ProviderStatus> {
 		const acc = accountId ?? codexAccountId(access);
 		const { json, note } = await getJson("https://chatgpt.com/backend-api/wham/usage", {
 			authorization: `Bearer ${access}`,
 			"user-agent": "pi-usage-limits",
 			...(acc ? { "chatgpt-account-id": acc } : {}),
-		}, unauthorizedNote);
-		if (!json) return { rows: [], note };
+		}, signal, unauthorizedNote);
+		if (note) return { rows: [], note };
+		const limits = json?.rate_limit;
+		if (!Object.hasOwn(limits ?? {}, "primary_window") && !Object.hasOwn(limits ?? {}, "secondary_window") &&
+			!Array.isArray(json?.additional_rate_limits)) return { rows: [], note: INVALID_USAGE_NOTE };
 		const row = (w: any): Row => {
 			const secs = num(w?.limit_window_seconds);
 			const label = !secs
@@ -1806,11 +1807,11 @@ export default function (pi: ExtensionAPI) {
 			};
 		};
 		const rows: Row[] = [];
-		if (json.rate_limit?.primary_window) rows.push(row(json.rate_limit.primary_window));
-		if (json.rate_limit?.secondary_window) rows.push(row(json.rate_limit.secondary_window));
+		if (limits?.primary_window != null) rows.push(row(limits.primary_window));
+		if (limits?.secondary_window != null) rows.push(row(limits.secondary_window));
 		// Separately metered buckets (e.g. "gpt-reserve") consume plan quota too.
 		for (const extra of Array.isArray(json.additional_rate_limits) ? json.additional_rate_limits : []) {
-			const name = typeof extra?.limit_name === "string" ? extra.limit_name : "extra";
+			const name = typeof extra?.limit_name === "string" && extra.limit_name.trim() ? extra.limit_name : "extra";
 			for (const w of [extra?.rate_limit?.primary_window, extra?.rate_limit?.secondary_window]) {
 				if (!w) continue;
 				const r = row(w);
@@ -1832,18 +1833,24 @@ export default function (pi: ExtensionAPI) {
 	// failed resolution (e.g. a credential command erroring) the same way; a
 	// rejection, should Pi ever surface one, propagates like a failed request
 	// and keeps the last good rows.
-	const PROVIDERS: Record<string, (ctx: ExtensionContext) => Promise<ProviderStatus | undefined> | undefined> = {
-		zai: async ctx => {
-			const key = await ctx.modelRegistry.getApiKeyForProvider("zai");
-			return key ? fetchZai(key) : undefined;
+	const PROVIDERS: Record<string, (ctx: ExtensionContext, signal: AbortSignal) => Promise<ProviderStatus | undefined> | undefined> = {
+		zai: async (ctx, signal) => {
+			let key: string | undefined;
+			try {
+				key = await ctx.modelRegistry.getApiKeyForProvider("zai");
+			} catch {
+				// A credential command's error can include private data.
+				return { rows: [], note: "credential lookup failed" };
+			}
+			return key && !signal.aborted ? fetchZai(key, signal) : undefined;
 		},
-		codex: () => {
-			const cred = readAuth()["openai-codex"];
-			return cred?.type === "oauth" && cred.access
-				? fetchCodex(cred.access, typeof cred.accountId === "string" ? cred.accountId : undefined)
+		codex: (_ctx, signal) => {
+			const cred = readAuth()?.["openai-codex"];
+			return cred?.type === "oauth" && typeof cred.access === "string" && cred.access.trim()
+				? fetchCodex(cred.access, signal, typeof cred.accountId === "string" ? cred.accountId : undefined)
 				: undefined;
 		},
-		openai: async () => {
+		openai: async (_ctx, signal) => {
 			const cred = readAuth()?.openai;
 			if (cred?.type !== "oauth" || !Array.isArray(cred.scopes) || !cred.scopes.includes("chatgpt.tokens.use.direct")) {
 				return { rows: [], note: "no usage endpoint", unavailable: true };
@@ -1859,7 +1866,7 @@ export default function (pi: ExtensionAPI) {
 			if ((cli?.auth_mode !== undefined && cli.auth_mode !== "chatgpt") || typeof access !== "string" || !access.trim()) {
 				return { rows: [], note: CODEX_CLI_SETUP_NOTE, unavailable: true };
 			}
-			return fetchCodex(access, typeof cli.tokens.account_id === "string" ? cli.tokens.account_id : undefined,
+			return fetchCodex(access, signal, typeof cli.tokens.account_id === "string" ? cli.tokens.account_id : undefined,
 				CODEX_CLI_EXPIRED_NOTE);
 		},
 	};
@@ -1876,30 +1883,37 @@ export default function (pi: ExtensionAPI) {
 	// `ctx` is the context of the event that asked for the data; credentials are
 	// resolved through it, never through a mutable global context.
 	function fetchProvider(key: string, force: boolean, ctx: ExtensionContext): Promise<boolean> {
-		if (inFlight.has(key)) return Promise.resolve(false);
+		if (!sessionActive || inFlight.has(key)) return Promise.resolve(false);
 		if (!force && Date.now() - (lastFetch.get(key) ?? 0) < MIN_FETCH_GAP_MS) return Promise.resolve(false);
-		const job = readProvider(key, ctx).finally(() => inFlight.delete(key));
+		const job = readProvider(key, ctx, usageSession.signal).finally(() => {
+			if (inFlight.get(key) === job) inFlight.delete(key);
+		});
 		inFlight.set(key, job);
 		return job;
 	}
 
-	async function readProvider(key: string, ctx: ExtensionContext): Promise<boolean> {
+	async function readProvider(key: string, ctx: ExtensionContext, session: AbortSignal): Promise<boolean> {
+		// Bound the whole refresh, including credential lookup and JSON decoding.
+		const signal = AbortSignal.any([session, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
 		let next: ProviderStatus;
-		let failed = false;
 		try {
-			const job = PROVIDERS[key]?.(ctx);
-			const resolved = job === undefined ? undefined : await job;
-			next = resolved ?? { rows: [], note: "not set up" };
-			failed = resolved !== undefined && !next.unavailable && next.rows.length === 0 && next.note !== undefined;
-		} catch (e) {
-			next = { rows: [], note: e instanceof Error && e.name === "TimeoutError"
+			const job = PROVIDERS[key]?.(ctx, signal);
+			const resolved = job === undefined ? undefined : await waitForResult(job, signal);
+			next = resolved ?? { rows: [], note: "not set up", unavailable: true };
+			// An explicit empty list is valid. A list of unusable rows is not.
+			if (next.rows.length) {
+				const rows = next.rows.filter(row => row.pct !== undefined || row.resetAt !== undefined);
+				next = rows.length ? { ...next, rows } : { rows: [], note: INVALID_USAGE_NOTE };
+			}
+		} catch {
+			next = { rows: [], note: signal.aborted
 				? "Usage request timed out; try /usage"
-				: errText(e) };
-			failed = true;
+				: "Usage request failed. Try /usage again." };
 		}
+		if (session.aborted) return false;
 		// A blip must not erase the last good numbers: keep them, say they are old.
 		const prev = cache.get(key);
-		cache.set(key, failed && prev?.rows.length ? { ...prev, stale: next.note } : next);
+		cache.set(key, next.note && !next.unavailable && prev?.rows.length ? { ...prev, stale: next.note } : next);
 		lastFetch.set(key, Date.now());
 		requestRender();
 		return true;
@@ -2355,10 +2369,14 @@ export default function (pi: ExtensionAPI) {
 	installAutoResume(pi, async ctx => {
 		const key = ctx.model ? PROVIDER_KEYS[ctx.model.provider] : undefined;
 		if (!key) return undefined;
+		const session = usageSession.signal;
 		// A running fetch (a footer refresh after a turn or a sent message) may have
 		// started before the limit was hit. Let it finish, then fetch again, so
 		// old data is never mistaken for a fresh reset.
-		while (inFlight.has(key)) await inFlight.get(key);
+		while (inFlight.has(key)) {
+			await inFlight.get(key);
+			if (session.aborted) return undefined;
+		}
 		return await fetchProvider(key, true, ctx) ? cache.get(key) : undefined;
 	});
 
@@ -2366,6 +2384,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => {
 		sessionActive = false;
 		warningContext = undefined;
+		usageSession.abort();
+		inFlight.clear();
+		cache.clear();
+		lastFetch.clear();
+		requestRender = () => {};
 		// Pi reuses its renderer across a same-mode reload, so removing apple-pi
 		// must restore normal copying itself.
 		copyCleanup?.();
@@ -2373,6 +2396,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (usageSession.signal.aborted) usageSession = new AbortController();
+		reportedWarnings.clear();
 		warningContext = ctx;
 		sessionActive = true;
 		updateSnapshot(ctx);
@@ -2458,17 +2483,18 @@ export default function (pi: ExtensionAPI) {
 		description: "Refresh provider usage limits footer",
 		handler: async (_args, ctx) => {
 			updateSnapshot(ctx);
+			const session = usageSession.signal;
 			const key = activeKey();
 			const fetched = await refresh(true, ctx);
+			if (session.aborted || key !== activeKey()) return;
+			const status = key ? cache.get(key) : undefined;
 			try {
-				ctx.ui.notify(
-					fetched
-						? "Usage limits updated"
-						: key
-							? "A usage refresh is already running"
-							: "This model's provider has no usage endpoint",
-					"info",
-				);
+				if (!key || status?.note === "no usage endpoint") ctx.ui.notify("This model's provider has no usage endpoint", "info");
+				else if (!fetched) ctx.ui.notify("A usage refresh is already running", "info");
+				else if (status?.stale) ctx.ui.notify(`Showing the last result · ${status.stale}`, "warning");
+				else if (status?.note) ctx.ui.notify(`${key} · ${status.note}`, "warning");
+				else if (!status?.rows.length) ctx.ui.notify(`${key} · no limits reported`, "info");
+				else ctx.ui.notify("Usage limits updated", "info");
 			} catch {
 				// ctx went stale mid-refresh (session replaced) — not fatal.
 			}

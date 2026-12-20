@@ -165,7 +165,9 @@ This check cannot find every command that can cause data loss or an unwanted ins
 
 ## Usage and checks
 
-The footer fetches usage at session start. It also refreshes when you send a message, after each turn of a run, after the agent settles, and when the model changes, at most once a minute per provider. `/usage` forces a refresh. The countdown is recalculated on every footer render; there is no separate timer.
+The footer fetches usage at session start. It refreshes when you send a message, after each turn, when the agent settles and when the model changes, at most once a minute per provider. The countdown updates whenever the footer renders.
+
+`/usage` forces a refresh and tells you whether the data is current, stale or unavailable. The ten-second timeout covers credential lookup and the request. If the provider fails or returns unusable data, the footer labels the last good numbers as stale. A missing login or an explicit empty result clears the old numbers. Closing Pi cancels the refresh and clears the session cache.
 
 The footer's `~120 tok/s` is an estimate of how fast content arrives, not the provider's billed token rate. It counts received answer text, thinking text (including summaries), and tool-call arguments at roughly four characters per token. Hidden reasoning is not counted. This estimate varies by language and content. Timing runs from the first nonempty piece of text to the end of the reply, including pauses but excluding the initial wait. The value uses total estimated tokens divided by total time across the last 10 qualifying replies; failed, cancelled, and very short replies are excluded.
 

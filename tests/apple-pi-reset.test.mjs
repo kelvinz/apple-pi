@@ -85,7 +85,7 @@ function loadExtension(responses = {}, state = { status: 200 }, clock = {}, env 
 			sentHeaders.push({ url, headers: options?.headers });
 			assert.ok(Object.hasOwn(responses, url), `Unexpected HTTP request: ${url}`);
 			await state.beforeResponse?.(options);
-			return { ok: state.status >= 200 && state.status < 300, status: state.status, json: async () => responses[url] };
+			return { ok: state.status >= 200 && state.status < 300, status: state.status, json: async () => Object.hasOwn(state, "response") ? state.response : responses[url] };
 		},
 	});
 	assert.equal(exports.__JITI_ERROR__, undefined, "The extension must compile");
@@ -322,7 +322,7 @@ for (const provider of Object.keys(fixtures)) {
 test("Codex: a ten-second timeout keeps cached usage and a successful retry clears the warning", async () => {
 	let signal;
 	const timeouts = [];
-	const clock = { AbortSignal: { timeout(ms) {
+	const clock = { AbortSignal: { any: AbortSignal.any, timeout(ms) {
 		timeouts.push(ms);
 		signal = new AbortController();
 		return signal.signal;
@@ -365,6 +365,50 @@ test("zai: a failed refresh keeps the last good rows and says they are old", asy
 	assert.ok(!plainText(footer).includes("showing last result"), "A good refresh clears the note");
 });
 
+test("/usage distinguishes fresh, stale, missing and unsupported usage", async () => {
+	const run = await createFooter("openai-codex", plainTheme);
+	const refresh = () => run.commands.get("usage").handler("", run.ctx);
+	run.state.status = 500;
+	await refresh();
+	assert.equal(run.notices.at(-1)[1], "warning");
+	assert.match(run.notices.at(-1)[0], /last result.*500/);
+	run.state.status = 200;
+	await refresh();
+	assert.deepEqual(run.notices.at(-1), ["Usage limits updated", "info"]);
+
+	for (const [provider, options, reason] of [
+		["openai", { files: openaiFiles({}) }, /codex login/],
+		["openai", { files: {} }, /no usage endpoint/],
+		["zai", { zaiApiKey: null, expectRequests: 0 }, /not set up/],
+		["other", {}, /no usage endpoint/],
+	]) {
+		const other = await createFooter(provider, plainTheme, 200, options);
+		await other.commands.get("usage").handler("", other.ctx);
+		assert.match(other.notices.at(-1)[0], reason);
+	}
+});
+
+test("malformed quota responses keep good rows stale, while an explicit empty result clears them", async () => {
+	for (const [provider, malformed, empty] of [
+		["zai", { data: { limits: [null] } }, { data: { limits: [] } }],
+		["openai-codex", { rate_limit: { primary_window: {} } }, { rate_limit: { primary_window: null } }],
+	]) {
+		const run = await createFooter(provider, plainTheme);
+		for (const response of [null, {}, malformed]) {
+			run.state.response = response;
+			await run.commands.get("usage").handler("", run.ctx);
+			assert.match(plainText(run.footer), /75% left/);
+			assert.match(plainText(run.footer), /showing last result.*invalid usage response/);
+			assert.equal(run.notices.at(-1)[1], "warning");
+		}
+		run.state.response = empty;
+		await run.commands.get("usage").handler("", run.ctx);
+		assert.match(plainText(run.footer), /no limits reported/);
+		assert.doesNotMatch(plainText(run.footer), /75% left/);
+		assert.match(run.notices.at(-1)[0], /no limits reported/);
+	}
+});
+
 // Z.ai credentials come from Pi's resolver, so saved references work and the
 // stored reference text itself is never sent to the provider.
 test("zai auth: a resolved literal key is sent as the bearer token", async () => {
@@ -397,15 +441,53 @@ test("zai auth: a failing resolver keeps the last good rows as stale", async () 
 	const options = { zaiApiKey: "good-key" };
 	const run = await createFooter("zai", plainTheme, 200, options);
 	assert.ok(plainText(run.footer).includes("100% left"));
-	options.zaiApiKey = new Error("credential command failed");
+	options.zaiApiKey = new Error("credential command failed with private details");
 	await run.commands.get("usage").handler("", run.ctx);
 	const text = plainText(run.footer);
 	assert.ok(text.includes("100% left"), "The last good rows stay");
-	assert.ok(text.includes("showing last result · credential command failed"));
+	assert.match(text, /showing last result · credential lookup failed/);
+	assert.doesNotMatch(text + JSON.stringify(run.notices), /private details/);
 	// A later successful lookup clears the stale note.
 	options.zaiApiKey = "good-key";
 	await run.commands.get("usage").handler("", run.ctx);
 	assert.ok(!plainText(run.footer).includes("showing last result"));
+});
+
+test("usage timeouts also cover credential lookup and discard a late key", { timeout: 2_000 }, async () => {
+	let release;
+	const options = { zaiApiKey: "good-key" };
+	const timeout = new AbortController();
+	options.clock = { AbortSignal: { any: AbortSignal.any, timeout: () => timeout.signal } };
+	const run = await createFooter("zai", plainTheme, 200, options);
+	options.zaiApiKey = new Promise(resolve => { release = resolve; });
+	const pending = run.commands.get("usage").handler("", run.ctx);
+	timeout.abort(new DOMException("Timed out", "TimeoutError"));
+	await pending;
+	assert.match(plainText(run.footer), /showing last result · Usage request timed out/);
+	release("late-key");
+	await settle();
+	assert.equal(run.requests.length, 1);
+});
+
+test("a pending refresh cannot publish into a replacement session or delay its first request", async () => {
+	const run = await createFooter("openai-codex", plainTheme);
+	let release, oldSignal;
+	run.state.beforeResponse = ({ signal }) => new Promise(resolve => { oldSignal = signal; release = resolve; });
+	const refreshing = run.commands.get("usage").handler("", run.ctx);
+	await run.events.get("session_shutdown")({}, run.ctx);
+	assert.equal(oldSignal.aborted, true);
+	run.state.beforeResponse = undefined;
+	run.state.status = 401;
+	await run.events.get("session_start")({}, run.ctx);
+	await settle();
+	assert.equal(run.requests.length, 3);
+	assert.match(plainText(run.footer), /token expired/);
+	assert.doesNotMatch(plainText(run.footer), /75% left/);
+	run.state.status = 200;
+	release();
+	await refreshing;
+	assert.match(plainText(run.footer), /token expired/);
+	assert.deepEqual(run.notices, []);
 });
 
 test("zai auth: a key Pi stops resolving replaces the rows with a not-set-up note", async () => {
