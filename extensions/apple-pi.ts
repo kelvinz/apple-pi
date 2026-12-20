@@ -49,9 +49,10 @@ import type { ExtensionAPI, ExtensionContext, MessageEndEvent, ReadonlyFooterDat
 import { getAgentDir, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MIN_FETCH_GAP_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 10 * 1000;
@@ -1093,12 +1094,13 @@ function nextCwd(command: ShellCommand, cwd: string | undefined, previous: strin
 
 /** The command with each throwaway delete replaced by `true`. */
 function withoutThrowawayDeletes(command: string, files: GuardFiles): string {
+	if (!/\b(?:rm|unlink)\b/.test(command)) return command;
 	const commands = parseShell(command);
 	if (!commands) return command;
 	const spans: [number, number][] = [];
 	let cwd: string | undefined = files.cwd;
 	let previous = "";
-	let tmpDir = process.env.TMPDIR;
+	let tmpDir = command.includes("TMPDIR") ? process.env.TMPDIR : undefined;
 	if (!tmpDir || !isAbsolute(tmpDir) || !files.tempRoot(files.real(tmpDir))) tmpDir = undefined;
 	let tempVar: string | undefined;
 	for (const cmd of commands) {
@@ -1132,10 +1134,26 @@ function withoutThrowawayDeletes(command: string, files: GuardFiles): string {
 	return command;
 }
 
-// Pi's own path rules: an `@` prefix is dropped and `~` is home.
+function expandHome(path: string): string {
+	return path === "~" || path.startsWith("~/") ? homedir() + path.slice(1) : path;
+}
+
+// Match Pi's write/edit path handling, including pasted macOS paths and file URLs.
 function piPath(cwd: string, given: string): string {
-	const path = given.replace(/^@/, "");
-	return resolve(cwd, path === "~" || path.startsWith("~/") ? homedir() + path.slice(1) : path);
+	const path = given.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
+	if (path.startsWith("file://")) return fileURLToPath(path);
+	return resolve(cwd, expandHome(path));
+}
+
+// Do not extend permission to a replacement, an external edit, or a directory
+// that later occupies the same path. Keep only metadata, never file contents.
+function fileRevision(path: string, expectedPath = path): string | undefined {
+	try {
+		const stat = lstatSync(path, { bigint: true });
+		if (stat.isFile() && realpathSync(path) === expectedPath) {
+			return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+		}
+	} catch { /* A missing or inaccessible file has no trusted revision. */ }
 }
 
 // The config sits in Pi's agent folder, outside every project, so a cloned
@@ -1162,7 +1180,8 @@ function readGuardConfig(): { throwaway: Record<string, unknown> } | undefined {
 
 // The config's key for the project at `top`: an absolute folder or one starting with `~/`.
 function projectKey(key: string, top: string, real: (path: string) => string): boolean {
-	return (isAbsolute(key) || key === "~" || key.startsWith("~/")) && real(piPath("/", key)) === top;
+	const path = expandHome(key);
+	return isAbsolute(path) && real(resolve(path)) === top;
 }
 
 // Folders that the config lists under "throwaway" for the project at `top`,
@@ -1205,7 +1224,7 @@ function addThrowaway(folders: IgnoredFolder[], files: GuardFiles): void {
 }
 
 /** The guard's view of real files, for a shell running in `cwd`. */
-export function throwawayFiles(cwd: string, created: ReadonlySet<string>, roots?: string[]): GuardFiles {
+export function throwawayFiles(cwd: string, created: Pick<ReadonlySet<string>, "has">, roots?: string[]): GuardFiles {
 	const home = homedir();
 	const isDirectory = (path: string) => { try { return statSync(path).isDirectory(); } catch { return false; } };
 	const real = (path: string): string => {
@@ -1220,48 +1239,82 @@ export function throwawayFiles(cwd: string, created: ReadonlySet<string>, roots?
 		const rel = relative(root, path);
 		return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
 	};
-	// A TMPDIR or XDG_CACHE_HOME set to home or above it would make everything throwaway.
-	const realHome = real(home);
-	const temp = [...new Set((roots ?? defaultTempRoots(home)).map(root => real(resolve(root))))]
-		.filter(root => root !== realHome && !inside(root, realHome) && dirname(root) !== root);
+	// Resolve roots only for deletes. Never let a relative setting, home or an
+	// ancestor of home make the current project or the entire account disposable.
+	let temp: string[] | undefined;
+	const tempRoots = () => {
+		if (!temp) {
+			const realHome = real(home);
+			temp = [...new Set((roots ?? defaultTempRoots(home)).filter(isAbsolute).map(root => real(resolve(root))))]
+				.filter(root => root !== realHome && !inside(root, realHome) && dirname(root) !== root);
+		}
+		return temp;
+	};
 	const git = (dir: string, args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
-	// The real top folder of the project that holds `path`. Throws outside a project.
+	const untracked = (top: string, rel: string) => git(top, ["--literal-pathspecs", "ls-files", "--", rel]) === "";
+	// Avoid starting Git for ordinary temp files. Inside a worktree, including
+	// one under /tmp, a failed Git check must leave the approval in place.
+	const tops = new Map<string, string>();
 	const projectTop = (path: string) => {
-		let dir = path;
-		while (!isDirectory(dir)) dir = dirname(dir);
-		return real(git(dir, ["rev-parse", "--show-toplevel"]).trim());
+		for (let dir = path; ; dir = dirname(dir)) {
+			if (tops.has(dir)) return tops.get(dir);
+			if (existsSync(join(dir, ".git"))) {
+				const top = real(git(dir, ["rev-parse", "--show-toplevel"]).replace(/\n$/, ""));
+				tops.set(dir, top);
+				return top;
+			}
+			if (dirname(dir) === dir) return undefined;
+		}
 	};
 	return {
 		cwd, home, real, isDirectory,
-		tempRoot: path => temp.includes(path),
+		tempRoot(path) {
+			if (!tempRoots().includes(path)) return false;
+			try {
+				// A pattern at the root could also select tracked files.
+				const top = projectTop(path);
+				return !top || (inside(top, path) && untracked(top, relative(top, path)));
+			} catch {
+				return false;
+			}
+		},
 		ignoredFolder(path) {
+			if (tempRoots().includes(path)) return undefined;
 			try {
 				const top = projectTop(path);
-				if (!inside(top, path)) return undefined;
+				if (!top || !inside(top, path)) return undefined;
 				const parts = relative(top, path).split(sep);
 				for (let i = 1; i <= parts.length; i++) {
 					const folder = parts.slice(0, i).join(sep);
 					// An ignored file such as `.env` is never offered, only folders.
 					if (!isDirectory(join(top, folder))) return undefined;
 					try { git(top, ["check-ignore", "-q", "--", folder]); } catch { continue; }
-					return git(top, ["--literal-pathspecs", "ls-files", "--", folder]) === "" ? { top, folder } : undefined;
+					return untracked(top, folder) ? { top, folder } : undefined;
 				}
 			} catch {}
 			return undefined;
 		},
 		throwaway(path) {
-			if (created.has(path) || temp.some(root => inside(root, path))) return true;
+			if (tempRoots().includes(path)) return false;
+			const disposable = created.has(path) || tempRoots().some(root => inside(root, path));
 			try {
 				const top = projectTop(path);
+				if (!top) return disposable;
 				if (!inside(top, path)) return false;
 				const rel = relative(top, path);
-				const listed = () => configuredThrowaway(top, real).some(folder => rel === folder || rel.startsWith(folder + sep));
-				if (!rel.split(sep).some(part => SCRATCH_NAME.test(part)) && !listed()) return false;
-				// Git must ignore it, and nothing in it may be tracked: tracked files can
-				// hold edits that were never committed. check-ignore fails when not ignored.
-				git(top, ["check-ignore", "-q", "--", rel]);
-				// A literal pathspec: a file named `a*b` is not a pattern.
-				return git(top, ["--literal-pathspecs", "ls-files", "--", rel]) === "";
+				if (!disposable) {
+					// Git must ignore a qualifying folder itself. An ignored file
+					// called notes-cache, or a .env inside a tracked tmp/, does not count.
+					const listed = configuredThrowaway(top, real);
+					const folders: string[] = [];
+					for (let dir = isDirectory(path) ? rel : dirname(rel); dir !== "."; dir = dirname(dir)) {
+						if (SCRATCH_NAME.test(basename(dir)) || listed.includes(dir)) folders.push(dir);
+					}
+					if (!folders.length) return false;
+					git(top, ["check-ignore", "--", ...folders]);
+				}
+				// Even a new file can have been added to Git since the write.
+				return untracked(top, rel);
 			} catch {
 				return false;
 			}
@@ -1382,8 +1435,9 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 	let active: GuardJob | undefined;
 	// A session can close without Pi aborting the individual tool call.
 	let session = new AbortController();
-	// Real paths of files that the write tool created this session.
-	const created = new Set<string>();
+	const pendingWrites = new Map<string, string>();
+	const revisions = new Map<string, string>();
+	const created = { has: (path: string) => revisions.has(path) && revisions.get(path) === fileRevision(path) };
 
 	function pump(): void {
 		if (active || waiting.length === 0) return;
@@ -1402,7 +1456,8 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_shutdown", () => {
-		created.clear();
+		pendingWrites.clear();
+		revisions.clear();
 		session.abort(); // Also removes and declines each queued job via onAbort.
 		session = new AbortController();
 		// A dialog on a UI that is gone may never settle; block its command and
@@ -1413,6 +1468,21 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 			active = undefined;
 		}
 		pi.events.emit("herdr:blocked", { active: false });
+	});
+
+	// A blocked call may never produce a result.
+	pi.on("agent_settled", () => pendingWrites.clear());
+
+	// A tool_call only asks to write. Execution may fail, be cancelled, or
+	// write elsewhere if another extension changes the tool's input.
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "write" && event.toolName !== "edit") return;
+		const path = pendingWrites.get(event.toolCallId);
+		pendingWrites.delete(event.toolCallId);
+		if (!path || event.isError || !ctx.cwd || typeof event.input.path !== "string") return;
+		const written = piPath(ctx.cwd, event.input.path);
+		const revision = fileRevision(written, path);
+		if (revision) revisions.set(path, revision);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -1429,9 +1499,13 @@ export function installDestructiveGuard(pi: ExtensionAPI): void {
 			const given = String((event.input as { path?: unknown }).path ?? "");
 			const path = piPath(ctx.cwd, given);
 			files = throwawayFiles(ctx.cwd, created);
-			// A file the agent writes new is its own, so it may delete it unasked.
-			if (event.toolName === "write" && !existsSync(path)) created.add(files.real(path));
-			if (!isGuardConfig(files.real(path), files.real)) return undefined;
+			const target = files.real(path);
+			if (!isGuardConfig(target, files.real)) {
+				if ((event.toolName === "write" && !existsSync(path)) || created.has(target)) {
+					pendingWrites.set(event.toolCallId, target);
+				}
+				return undefined;
+			}
 			command = `${event.toolName} ${given.replace(/^@/, "")}`;
 			reason = CONFIG_CHANGE;
 		} else return undefined;

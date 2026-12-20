@@ -135,17 +135,17 @@ Commands that change things you can easily restore run without a question: `rmdi
 
 An `rm` or `unlink` in the `bash` tool runs without a question when every file or folder that it names is throwaway. PowerShell quotes and lists paths differently (`rm /tmp/a,~/b` deletes two paths), so its deletes always ask.
 
-- inside a temp or cache folder: `/tmp`, the system temp folder (`$TMPDIR`), `~/Library/Caches`, `~/.cache`, or `$XDG_CACHE_HOME`. The folder itself, and a pattern that matches almost everything in it, such as `rm -rf /tmp/*`, `/tmp/.*`, or `/tmp/[a-z]*`, still ask, because other programs keep files there too. A `TMPDIR` or `XDG_CACHE_HOME` set to your home folder or `/` is not used. A pattern with a name in it, such as `rm /tmp/dbg*.mjs`, does not ask;
-- in a project folder that Git ignores and that has a scratch-style name: `scratch`, `tmp`, `temp`, or `cache`, alone or at the end of a name, such as `verify-scratch` or `.cache`;
+- inside `/tmp`, the system temp folder, `$TMPDIR`, `~/Library/Caches`, `~/.cache`, or `$XDG_CACHE_HOME`. Deleting a root folder or using a broad pattern such as `/tmp/*`, `/tmp/.*` or `/tmp/[a-z]*` still asks. A more specific pattern such as `/tmp/dbg*.mjs` normally runs unasked. The guard ignores relative temp and cache settings, your home folder and its ancestors.
+- inside a folder that Git ignores and whose name is `scratch`, `tmp`, `temp` or `cache`, or ends in one of those words after a separator, such as `verify-scratch` or `.cache`. An ignored file called `notes-cache` does not qualify. Neither does an ignored file inside a tracked `tmp/` folder on the strength of the folder name alone.
 - in a project folder that Git ignores and that you list for that project in `~/.pi/agent/apple-pi.json`, for folders without such a name, such as a folder of screenshots. The file does not exist until you make it, or until you choose **Yes, and don't ask again** in the question. Each key is a project's top folder (absolute or starting with `~/`), and the folders are relative to it. It lives in Pi's agent folder, outside every project, so a project you clone cannot mark files such as `.env` throwaway:
 
   ```json
   { "throwaway": { "~/Documents/Git/msq-void": ["verify-evidence"] } }
   ```
 
-- a new file that the agent made with the `write` tool in this session, such as a test fixture it deletes after one run.
+- a new file that Pi's `write` tool successfully created in this session. The guard checks the file's identity, size and timestamps. Pi can keep editing its own file with `write` or `edit`. An outside edit or replacement ends this exception. A pending, failed or cancelled write grants no permission.
 
-A folder that Git ignores is not enough by itself: projects also ignore `.env`, notes, and exports that you cannot get back. A file that Git tracks always asks, even inside a scratch folder, because it can hold edits that you have not committed. Changing `~/.pi/agent/apple-pi.json` with `write`, `edit`, or a shell command that names `apple-pi.json` asks first, because the file decides what runs unasked. A simple Bash read such as `cat ~/.pi/agent/apple-pi.json` runs unasked.
+Git can also ignore work you cannot recover, such as notes, exports and `.env`. The guard checks for tracked files before it allows cleanup, even in temporary projects. Changing `~/.pi/agent/apple-pi.json` with `write`, `edit` or a shell command naming `apple-pi.json` asks first. This includes Pi file URLs pointing to the config. A simple Bash read such as `cat ~/.pi/agent/apple-pi.json` runs unasked.
 
 Creating temporary files normally runs unasked. The guard still checks heredoc contents because a command can write a script and run it in the same call. Bash cleanup also runs unasked for quoted paths like `"$TMPDIR/report.txt"` and for the exact quoted result of an initial `mktemp` or `mktemp -d` assignment, as in `f=$(mktemp) && echo test > "$f" && rm "$f"`. The guard stops trusting variables when another command could change them.
 

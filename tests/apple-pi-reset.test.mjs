@@ -51,7 +51,7 @@ function loadExtension(responses = {}, state = { status: 200 }, clock = {}, env 
 			if (name === "node:fs") return {
 				// The guard's throwaway checks look at real files.
 				existsSync: path => (state.files && Object.hasOwn(state.files, path)) || realFs.existsSync(path),
-				realpathSync: realFs.realpathSync, statSync: realFs.statSync,
+				realpathSync: realFs.realpathSync, statSync: realFs.statSync, lstatSync: realFs.lstatSync,
 				// The guard saves its config here; tests read it back from `state.files`.
 				mkdirSync: () => {},
 				writeFileSync: (path, text) => { state.files = { ...state.files, [path]: text }; },
@@ -72,7 +72,7 @@ function loadExtension(responses = {}, state = { status: 200 }, clock = {}, env 
 				},
 			};
 			if (name === "node:os") return { homedir: () => "/mock-home", tmpdir: () => "/mock-tmp" };
-			if (name === "node:path") return requirePi(name);
+			if (name === "node:path" || name === "node:url") return requirePi(name);
 			throw new Error(`Unexpected import: ${name}`);
 		},
 		Date: class extends Date { static now() { return clock.now?.() ?? now; } },
@@ -1654,7 +1654,9 @@ test("guard: real files: ignored scratch folders, configured folders, and new fi
 		const sh = (...args) => execFileSync("git", ["-C", root, ...args], { stdio: "ignore" });
 		const write = (path, text = "x") => { realFs.mkdirSync(join(root, path, ".."), { recursive: true }); realFs.writeFileSync(join(root, path), text); };
 		sh("init", "-q");
-		write(".gitignore", "/dist/\n/node_modules/\n/.next/\n/verify-evidence/\n/out-scratch/\n/tasks\n/exports/\n");
+		write(".gitignore", "/dist/\n/node_modules/\n/.next/\n/verify-evidence/\n/out-scratch/\n/tasks\n/exports/\n/notes-cache\n*.local\n");
+		write("notes-cache");
+		write("src/tmp/settings.local");
 		for (const path of ["dist/a", "node_modules/pkg/a", ".next/keep", "src/dist/a", "verify-evidence/f-35/a.png", "verify-evidence/f-35/requests.json", "out-scratch/x.mjs", "tasks/context.md", "exports/survey.csv", "src/app.ts", "src/tmp/kept.ts", "forced-scratch/keep"]) write(path);
 		write("forced-scratch/.gitignore", "*\n");
 		sh("add", ".gitignore", "src/app.ts", "src/tmp/kept.ts");
@@ -1672,11 +1674,22 @@ test("guard: real files: ignored scratch folders, configured folders, and new fi
 		for (const command of [
 			// Ignored, but neither scratch-named nor configured.
 			"rm tasks/context.md", "rm -rf exports", "rm -rf .next", "rm -rf src/dist", "rm -rf dist", "rm node_modules/pkg/a",
+			// A scratch-named file, or an ignored file in a non-ignored folder, is not an ignored folder.
+			"rm notes-cache", "rm src/tmp/settings.local",
 			// Tracked, even inside an ignored or scratch-named folder.
 			"rm src/app.ts", "rm -rf src/tmp", "rm -rf forced-scratch",
 			// The symlink's target, not the link.
 			"rm -rf verify-evidence/link/", "rm verify-evidence/link/app.ts",
 		]) assert.ok(destructiveReason(command, files), command);
+		const inTemp = throwawayFiles(root, created, [join(root, "..")]);
+		assert.ok(destructiveReason("rm src/app.ts", inTemp), "A project in a temp folder still has tracked files");
+		assert.ok(destructiveReason("rm -rf src/tmp", inTemp), "Tracked descendants also count");
+		assert.equal(destructiveReason("rm generated.txt", inTemp), undefined);
+		const tempInProject = throwawayFiles(root, created, [join(root, "src"), join(root, "out-scratch")]);
+		assert.ok(destructiveReason("rm src/app*.ts", tempInProject), "A temp pattern must not include tracked files");
+		assert.ok(destructiveReason("rm -rf out-scratch", tempInProject), "A temp root stays protected even if ignored");
+		assert.ok(destructiveReason("rm -rf out-scratch/*", tempInProject));
+		assert.equal(destructiveReason("rm out-scratch/x.mjs", tempInProject), undefined);
 	} finally {
 		realFs.rmSync(root, { recursive: true, force: true });
 	}
@@ -1684,9 +1697,10 @@ test("guard: real files: ignored scratch folders, configured folders, and new fi
 
 test("guard: a temp or cache setting that points at home or the root is not a temp folder", () => {
 	const { destructiveReason, throwawayFiles } = loadExtension();
-	const files = throwawayFiles("/", new Set(), ["/mock-home", "/", "/mock-home/.cache"]);
+	const files = throwawayFiles("/", new Set(), ["/mock-home", "/", "/mock-home/.cache", "."]);
 	assert.ok(destructiveReason("rm -rf /mock-home/notes", files));
 	assert.ok(destructiveReason("rm -rf /etc/x", files));
+	assert.ok(destructiveReason(`rm "${process.cwd()}/untracked.txt"`, files), "A relative cache setting cannot make the whole project temporary");
 	assert.equal(destructiveReason("rm -rf /mock-home/.cache/x", files), undefined);
 });
 
@@ -1696,7 +1710,11 @@ test("guard: a file that write creates may be deleted unasked; the guard config 
 		realFs.writeFileSync(join(root, "old.ts"), "x");
 		const run = guardRun({ answer: "No", cwd: root });
 		assert.equal(await run.call("write", { path: "src/new.test.ts", content: "x" }), undefined);
+		realFs.mkdirSync(join(root, "src"));
+		realFs.writeFileSync(join(root, "src/new.test.ts"), "x");
+		await run.result("write", { path: "src/new.test.ts" });
 		assert.equal(await run.call("write", { path: "old.ts", content: "y" }), undefined);
+		await run.result("write", { path: "old.ts" });
 		assert.equal(await run.call("bash", { command: "rm src/new.test.ts" }), undefined);
 		assert.equal((await run.call("bash", { command: "rm old.ts" })).block, true);
 		assert.equal((await run.call("edit", { path: "/mock-agent/apple-pi.json", edits: [] })).block, true);
@@ -1707,14 +1725,54 @@ test("guard: a file that write creates may be deleted unasked; the guard config 
 		assert.match(run.asked[1][0], /Command:\nedit \/mock-agent\/apple-pi\.json$/);
 		// PowerShell lists and quotes differently, so its deletes always ask.
 		assert.equal(await run.call("write", { path: "made.ps1", content: "x" }), undefined);
+		realFs.writeFileSync(join(root, "made.ps1"), "x");
+		await run.result("write", { path: "made.ps1" });
 		assert.equal((await run.call("powershell", { command: "rm made.ps1" })).block, true);
 		assert.equal(await run.call("bash", { command: "rm made.ps1" }), undefined);
 		// A new session starts with no files of its own.
 		await run.shutdown();
-		const next = guardRun({ answer: "No", cwd: root });
-		assert.equal((await next.call("bash", { command: "rm src/new.test.ts" })).block, true);
+		assert.equal((await run.call("bash", { command: "rm src/new.test.ts" })).block, true);
 	} finally {
 		realFs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("guard: a new path is trusted only after its own successful write, while that file is unchanged", async t => {
+	const root = realpathSync(realFs.mkdtempSync(join(import.meta.dirname, ".guard-")));
+	t.after(() => realFs.rmSync(root, { recursive: true, force: true }));
+	execFileSync("git", ["-C", root, "init", "-q"]);
+	const run = guardRun({ hasUI: false, cwd: root });
+	const remove = path => run.call("bash", { command: `rm ${path}` });
+	for (const path of ["failed", "new", "cancelled", "changed", "tracked"]) {
+		assert.equal(await run.call("write", { path, content: "x" }, undefined, path), undefined);
+		realFs.writeFileSync(join(root, path), "x");
+	}
+	assert.equal((await remove("new")).block, true, "Pending writes do not grant permission");
+	await run.result("write", { path: "new" }, false, "new");
+	await run.result("write", { path: "failed" }, true, "failed");
+	await run.result("write", { path: "new" }, false, "changed");
+	assert.equal((await remove("failed")).block, true);
+	assert.equal((await remove("changed")).block, true, "Another extension changed the destination");
+	assert.equal(await remove("new"), undefined);
+
+	await run.call("edit", { path: "new" });
+	realFs.writeFileSync(join(root, "new"), "edited by Pi");
+	await run.result("edit", { path: "new" });
+	assert.equal(await remove("new"), undefined, "Pi can still clean up its own edits");
+	realFs.writeFileSync(join(root, "new"), "work added outside Pi");
+	assert.equal((await remove("new")).block, true, "External edits need approval");
+	await run.result("write", { path: "tracked" }, false, "tracked");
+	execFileSync("git", ["-C", root, "add", "tracked"]);
+	assert.equal((await remove("tracked")).block, true);
+	await run.shutdown();
+	await run.result("write", { path: "cancelled" }, false, "cancelled");
+	assert.equal((await remove("cancelled")).block, true, "A late result cannot grant a new session permission");
+});
+
+test("guard: file URLs for Pi's config get the same protection as ordinary paths", async () => {
+	const run = guardRun({ hasUI: false, cwd: "/project" });
+	for (const tool of ["write", "edit"]) {
+		assert.equal((await run.call(tool, { path: "file:///mock-agent/apple-pi.json" })).block, true);
 	}
 });
 
@@ -1823,8 +1881,9 @@ function guardRun({ hasUI = true, answer = "Yes", confirmError, reply, inputErro
 		},
 	});
 	const ctx = ctxFor();
-	const call = (toolName, input, callSignal) => handlers.get("tool_call")({ toolName, input }, callSignal ? ctxFor(callSignal) : ctx);
-	return { call, state, signals, asked, summaries, dialogs, dialogEvents, shutdown: () => handlers.get("session_shutdown")({}, ctxFor()), maxOpen: () => maxOpenDialogs, openCount: () => openDialogs, current: () => dialogs.findLast(dialog => !dialog.closed) };
+	const call = (toolName, input, callSignal, toolCallId = "call") => handlers.get("tool_call")({ toolName, input, toolCallId }, callSignal ? ctxFor(callSignal) : ctx);
+	const result = (toolName, input, isError = false, toolCallId = "call") => handlers.get("tool_result")({ toolName, input, isError, toolCallId }, ctx);
+	return { call, result, state, signals, asked, summaries, dialogs, dialogEvents, shutdown: () => handlers.get("session_shutdown")({}, ctxFor()), maxOpen: () => maxOpenDialogs, openCount: () => openDialogs, current: () => dialogs.findLast(dialog => !dialog.closed) };
 }
 
 test("guard: an allowed command runs and clears the blocked signal", async () => {
