@@ -398,7 +398,10 @@ const AUTO_RESUME_STATUS = "apple-pi-auto-resume";
 // Only assistant errors qualify. Ordinary 429s, auth errors, and successful
 // replies discussing quotas must never start unattended work.
 export function isUsageLimit(error: string): boolean {
-	return /usage[_ ]limit(?:[_ ]reached)?|(?:quota|subscription limit).{0,50}(?:exhausted|exceeded|reached)|(?:exhausted|exceeded|reached).{0,50}(?:quota|subscription limit)/i.test(error);
+	// A failure to read usage limits is not evidence that the plan ran out.
+	return /(?:usage[_ ]limit|quota|subscription[_ ]limit).{0,50}(?:exhausted|exceeded|reached|\bhit\b)/i.test(error)
+		|| /(?:exhausted|exceeded|reached|\bhit\b).{0,50}(?:usage[_ ]limit|quota|subscription[_ ]limit)/i.test(error)
+		|| /^usage[_ ]limit[.!]?(?:$|\s+try again in\b)/i.test(error.trim());
 }
 
 // Pi's Codex adapter turns resets_at into "Try again in ~N min.". Keep the

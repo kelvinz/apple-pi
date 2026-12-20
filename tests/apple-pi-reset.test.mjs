@@ -1256,8 +1256,11 @@ test("auto-resume: retry hints accept minutes, compound durations, zero, and rej
 		assert.equal(usageRetryAt(text, now), undefined);
 	}
 	assert.ok(isUsageLimit("usage_limit_reached"));
+	assert.ok(isUsageLimit("subscription_sharing_usage_limit_exceeded"));
 	assert.ok(isUsageLimit("Subscription quota exceeded"));
 	assert.equal(isUsageLimit("429: too many requests"), false);
+	assert.equal(isUsageLimit("Could not fetch usage limits"), false);
+	assert.equal(isUsageLimit("Network error reading usage limit status"), false);
 });
 
 test("auto-resume: always-on resumes once at the error's reset plus one minute, only after settlement", async t => {
@@ -1431,12 +1434,17 @@ test("auto-resume: waits for idle and approval dialogs without losing the deadli
 test("auto-resume: successful retries, other errors, and aborts cancel; ordinary input is unaffected otherwise", async t => {
 	const run = await createAutoResume(t);
 	assert.equal(await run.input("normal message"), undefined);
-	for (const [text, reason] of [[quotaError, "stop"], [quotaError, "aborted"], ["401 authentication failed", "error"], ["429 too many requests", "error"]]) {
+	for (const [text, reason] of [
+		[quotaError, "stop"], [quotaError, "aborted"], ["401 authentication failed", "error"],
+		["429 too many requests", "error"], ["Could not fetch usage limits", "error"],
+	]) {
 		await run.error();
 		await run.emit("agent_settled");
 		await run.error(text, reason);
 		assert.equal(run.timers.size, 0);
 		await run.emit("agent_settled");
+		assert.equal(run.timers.size, 0, text);
+		assert.equal(await run.input("another message"), undefined);
 	}
 	assert.deepEqual(run.prompts, []);
 });
