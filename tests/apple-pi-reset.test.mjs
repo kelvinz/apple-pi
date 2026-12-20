@@ -2068,8 +2068,7 @@ test("guard queue: shutdown blocks waiting calls, frees the queue, and blocks st
 	assert.equal((await second).block, true);
 	assert.deepEqual(asPlain(run.signals.at(-1)), ["herdr:blocked", { active: false }]);
 	assert.equal(run.dialogs.length, 1, "The queued question never opened");
-	// The shut-down session's dialog resolves the way a destroyed UI does.
-	run.dialogs[0].aborts();
+	assert.equal(run.openCount(), 0, "Shutdown also closes the selector");
 	// The replacement session can ask again; an old queued request cannot.
 	const third = run.call("bash", { command: "rm c" });
 	await settle();
@@ -2077,6 +2076,30 @@ test("guard queue: shutdown blocks waiting calls, frees the queue, and blocks st
 	run.current().answer("No");
 	assert.equal((await third).block, true);
 	assert.equal(run.maxOpen(), 1);
+});
+
+test("guard queue: shutdown cancels the summary and a late selector cannot clear the next session's status", async () => {
+	const pending = guardRun({ pending: true });
+	const waiting = pending.call("bash", { command: "rm pending" });
+	pending.shutdown();
+	assert.equal((await waiting).block, true);
+	assert.equal(pending.summaries[0].options.signal.aborted, true);
+	assert.equal(pending.asked.length, 0);
+
+	const choices = [];
+	const run = guardRun({ select: () => new Promise(resolve => choices.push(resolve)) });
+	const first = run.call("bash", { command: "rm first" });
+	await settle();
+	run.shutdown();
+	assert.equal((await first).block, true);
+	const second = run.call("bash", { command: "rm second" });
+	await settle();
+	choices[0]("Yes");
+	await settle();
+	assert.equal(run.signals.at(-1)[1].active, true);
+	choices[1]("No");
+	assert.equal((await second).block, true);
+	assert.equal(run.signals.at(-1)[1].active, false);
 });
 
 test("guard queue: concurrent calls settle in order with Pi's real extension selector", async t => {
