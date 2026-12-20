@@ -27,12 +27,12 @@ Do these steps in order on each computer. Pi loads the repository in place: `pi 
 
 ### 1. Check the requirements
 
-Git, Node.js 22.19 or later, pnpm, and `@earendil-works/pi-coding-agent` (the upstream package, checked with Pi 1.3.0; the tool-title renderer resolver needs its `registerToolRenderer` API). Pi supplies the extension's runtime dependencies, so the repository needs no build step.
+You need Git, Node.js 22.19 or later, pnpm, and `@earendil-works/pi-coding-agent`. The tests run against Pi 1.10.0. Pi supplies the runtime dependencies, including the `registerToolRenderer` API for tool titles. No build step is needed.
 
 Run `pi --version`. If Pi is missing, install the tested version:
 
 ```bash
-pnpm add -g @earendil-works/pi-coding-agent@1.3.0
+pnpm add -g @earendil-works/pi-coding-agent@1.10.0
 ```
 
 ### 2. Clone the repository
@@ -157,9 +157,20 @@ Run-once tools also run without a question, because they keep the package only i
 
 The check also looks inside `bash -c`, `eval`, `xargs`, `$( … )`, subshells, and chained commands. It checks commands after wrappers such as `sudo`, `timeout`, `nice`, `env`, `watch`, and `npx`, including their common options. Codemode scripts call tools through the same check.
 
-Before the question opens, your current model explains what the **whole command will do**, in plain words, like one person talking to another. It assumes you know Git ideas such as commits and branches, but not what each command or option does. The request asks for 2 or 3 sentences of at most 20 words in ASD-STE100 Simplified Technical English, in one paragraph, without notes in brackets or words such as "pipe" or "reflog". It first says what the command does, step by step, and then what it changes outside the project folder and what is lost for good, leaving out a part that does not apply. The guard sends its own reason for asking (for example, "Throws away every edit that you have not committed") with the command, so the explanation can name the specific risk. For example, `cd app && rm -rf dist && npm run build` should explain going into `app`, deleting `dist` and all its files for good, and then building the app. Only commands that the guard flags get an explanation. The prompt shows the explanation without a label, then the original command, and offers **Yes**, **No**, and **Type a reply**, without extra help text about these choices. When the only reason to ask is `rm` or `unlink` in git-ignored project folders that hold no tracked files, it also offers **Yes, and don't ask again for verify-evidence/** (with the folder names). That choice runs the command and adds those folders to `~/.pi/agent/apple-pi.json`, so later deletes in them run unasked. It is not offered for an ignored file such as `.env`, when other parts of the command ask, or when that file cannot be read as JSON. A typed reply stops the command and sends your instructions back to the agent. Closing either question or submitting an empty reply also stops the command. Print and JSON runs cannot ask, so they block these commands. Questions are asked one at a time: concurrent flagged commands (including several from one codemode script) queue, so one question can never displace another unresolved one. Cancelling a queued command blocks it without a question, and closing the session blocks everything still waiting. While the question is open, apple-pi sends a `herdr:blocked` event. The tests check this event, but the live Herdr pane display has not been verified.
+### Answering a permission question
 
-Each summary adds one model request through Pi's configured model and authentication (Pi 1.3.0's `modelRegistry.streamSimple`, documented in `docs/extensions.md`). It sends the full command, the shell tool name, and the guard's reason for asking, not your chat history or file contents. Command text can contain secrets; those are sent to the selected provider too. Virtual models use their configured routing. This adds latency and provider usage; the guard does not add that usage to the main chat's displayed totals. The summary has no tools and cannot grant permission. It is an AI interpretation, not proof of what will happen.
+For a flagged command, the current model explains the steps, what changes outside the project and what you could lose. The guard gives the model its reason for asking and requests two or three short sentences in ASD-STE100 Simplified Technical English. For example, the explanation for `cd app && rm -rf dist && npm run build` should cover entering `app`, deleting `dist` and its contents for good, and rebuilding the app.
+
+The question shows the explanation and the full command. Terminal control characters appear as visible escapes. Line breaks stay in place.
+
+- **Yes** allows this command once.
+- **No** stops it. Closing a question or submitting an empty reply also stops the command.
+- **Type a reply** stops the command and sends your instructions to the agent.
+- **Yes, and don't ask again for verify-evidence/** allows the command and saves the named folders in `~/.pi/agent/apple-pi.json`. This choice appears only when all the actions that need approval are `rm` or `unlink` in ignored project folders with no tracked files. An ignored file alone, such as `.env`, does not qualify. An unreadable config disables the choice.
+
+Print and JSON runs block flagged commands. In interactive sessions, questions open one at a time, including concurrent calls from a codemode script. Cancelling a queued call blocks it without opening a question. Closing the session cancels the active summary or dialog and blocks all waiting commands. The guard sends a `herdr:blocked` event while a question is pending. The tests check this event. The live Herdr display remains unverified.
+
+Each summary adds one request through Pi's configured model and authentication (`modelRegistry.streamSimple`). **The selected provider receives the full command, including any secrets in it.** It also gets the tool name and the guard's reason for asking. The guard sends no chat history or separate file contents. Virtual models use their configured routing. The request adds latency and provider usage, which the guard leaves out of the main chat totals. The model has no tools and cannot grant permission. Check the command yourself before approving it.
 
 The summary request has a 15-second limit. Missing models, failed requests, incomplete or empty responses, and commands over 16,000 characters show the guard's reason for asking and a note that no summary is available, beside the full command. The guard does not show a guessed or partial summary instead. Cancelling the agent stops the command. Print and JSON runs block without making a summary request.
 
@@ -182,7 +193,12 @@ TZ=America/New_York pnpm test
 TZ=UTC pnpm test
 ```
 
-The tests use the jiti compiler and TUI helpers from a global `@earendil-works/pi-coding-agent` (found through `pnpm root -g` or `npm root -g`; set `PI_PACKAGE_DIR` for another location). Credentials and HTTP responses are mocked, so no provider requests happen. They cover reset formats, footer widths, Codex/Z.ai parsing, OpenAI subscription quota via Codex CLI (custom paths, missing/invalid credentials, API-key isolation, stale data, separate caches, and use as the auto-resume reset when the error has no hint), Z.ai credential resolution through Pi's registry (including missing and failing credentials and a provider switch during a pending resolution), stale data after a failed refresh, the once-a-minute refresh limit, output-speed averaging and filtering, the tool-title renderer resolver (checked against Pi's real extension loader and tool merge, so registered tools are never replaced), and the copy reflow rules. Clipboard tests cover Herdr routing without SSH variables, UTF-8 encoding, size limits, write errors, reloads, and Pi's real selection-copy action with a simulated terminal. Copy-cleanup tests cover restoring native copying on shutdown and removal, including through Pi's real forwarding TUI reference. Guard tests cover which commands ask and which run unasked, the Herdr blocked signal, declined and headless calls, non-shell tools, and the one-question-at-a-time queue for concurrent calls (including concurrent approvals through Pi's real extension selector). Fake-clock auto-resume tests cover the reset buffer, the hint-first and first-window-reset rule, weekly windows, queued text/images and their provider-context conversion, sleep/wake, unknown-reset backoff, approval dialogs, and timer cleanup (including closing during a pending fetch).
+The tests use the jiti compiler and TUI helpers from a global `@earendil-works/pi-coding-agent`. They find Pi through `pnpm root -g` or `npm root -g`. Set `PI_PACKAGE_DIR` to use a different installation. Credentials and HTTP responses are mocked.
+
+- Footer checks cover reset formatting, terminal widths, token and cost totals, output speed, provider parsing, credential isolation, timeouts and stale results.
+- UI checks use Pi's extension loader, tool renderer, fullscreen layout and clipboard action. They cover previous-message navigation, reflow, Herdr routing, UTF-8 limits, write errors and callback restoration on reload.
+- Permission checks use temporary Git projects and Pi's selector. They cover tracked files, successful and failed writes, outside edits, config protection, queued decisions, cancellation and Herdr status.
+- Auto-resume tests use a fake clock to check retry hints, reset times, backoff, sleep and wake, queued messages and images, approval dialogs and shutdown during a refresh.
 
 They do not cover live provider endpoints, live auto-resume behavior, or mouse and copy behavior in a terminal. Fullscreen navigation and copy rely on internal Pi layout fields and may break after a Pi update. Check these by hand:
 
