@@ -1281,6 +1281,38 @@ test("auto-resume: always-on resumes once at the error's reset plus one minute, 
 	assert.deepEqual(run.prompts, ["continue"], "No repeated jobs after a successful submission");
 });
 
+test("auto-resume: a zero-minute hint uses the failure time even when settlement and the footer are slow", async t => {
+	let finish;
+	const run = await createAutoResume(t, { freshUsage: () => new Promise(resolve => { finish = resolve; }) });
+	await run.error("Usage limit reached. Try again in 0 min.");
+	run.jump(45_000);
+	const settling = run.emit("agent_settled");
+	assert.equal(run.timers.size, 1, "The hint can schedule the timer before the footer responds");
+	run.jump(14_999);
+	assert.deepEqual(run.prompts, []);
+	run.jump(1);
+	assert.deepEqual(run.prompts, ["continue"]);
+	finish({ rows: [] });
+	await settling;
+	assert.equal(run.timers.size, 0);
+});
+
+test("auto-resume: concurrent settlement events share one lookup and ignore unnamed extra buckets", async t => {
+	let lookups = 0;
+	const run = await createAutoResume(t, { freshUsage: async () => {
+		lookups++;
+		return { rows: [{ bucket: "", resetAt: now + 60_000 }, { resetAt: now + 10 * 60_000 }] };
+	} });
+	await run.error("Subscription quota exceeded");
+	await Promise.all([run.emit("agent_settled"), run.emit("agent_settled")]);
+	assert.equal(lookups, 1);
+	assert.equal(run.timers.size, 1);
+	run.jump(10 * 60_000);
+	assert.deepEqual(run.prompts, []);
+	run.jump(60_000);
+	assert.deepEqual(run.prompts, ["continue"]);
+});
+
 test("auto-resume: waiting messages and images join the transcript without changing the deadline", async t => {
 	const run = await createAutoResume(t);
 	await run.error();
@@ -1394,7 +1426,7 @@ test("auto-resume: shutdown/reload/session replacement clear all timers and do n
 test("auto-resume: a close during an awaited reset fetch cannot revive the timer", async t => {
 	let finish;
 	const run = await createAutoResume(t, { freshUsage: () => new Promise(resolve => { finish = resolve; }) });
-	await run.error();
+	await run.error("Subscription quota exceeded");
 	const settling = run.emit("agent_settled");
 	await run.emit("session_shutdown");
 	await run.emit("session_start");

@@ -430,6 +430,7 @@ export function installAutoResume(
 		model: string | undefined;
 		error: string;
 		failedAt: number;
+		settled?: boolean;
 		deadline?: number;
 		// The deadline is a backoff retry, not a reset time anyone reported.
 		guessed?: boolean;
@@ -537,27 +538,9 @@ export function installAutoResume(
 		return { action: "handled" };
 	});
 
-	pi.on("agent_settled", async (_event, ctx) => {
-		const wait = waiting;
-		if (!wait || !current(wait) || wait.deadline !== undefined) return;
-		wait.ctx = ctx;
-		let usage: ProviderStatus | undefined;
-		try { usage = await freshUsage(ctx); } catch { /* Error hint still works. */ }
-		// Shutdown/reload/session replacement can happen during the fetch.
-		if (!current(wait) || wait.deadline !== undefined) return;
-		const hint = usageRetryAt(wait.error, wait.failedAt);
-		// Additional buckets may belong to another model, so they never set the
-		// retry. Never schedule from retained stale rows or passed resets.
-		const resets = usage && !usage.stale ? usage.rows
-			.filter(row => !row.bucket && row.resetAt !== undefined && Number.isFinite(new Date(row.resetAt).getTime()) && row.resetAt > Date.now())
-			.map(row => row.resetAt!) : [];
-		// The error's hint names the limit that was hit. Otherwise wait for the
-		// first window reset: a longer window's reset also resets the shorter
-		// ones. Usage levels are not trusted to say which window blocks: OpenAI's
-		// Subscription Sharing limit blocked Pi at 98% (tasks/context.md).
-		const next = hint ?? (resets.length ? Math.min(...resets) : undefined);
-		if (next !== undefined) {
-			wait.deadline = Math.max(Date.now(), next) + RESUME_BUFFER_MS;
+	function schedule(wait: Wait, resetAt?: number): void {
+		if (resetAt !== undefined && Number.isFinite(new Date(resetAt + RESUME_BUFFER_MS).getTime())) {
+			wait.deadline = resetAt + RESUME_BUFFER_MS;
 			unknownRetries = 0;
 		} else {
 			// No trustworthy reset information: retry conservatively, backing off
@@ -566,8 +549,29 @@ export function installAutoResume(
 			wait.guessed = true;
 		}
 		show(wait);
-		timer = setTimeout(() => tick(wait), Math.min(wait.deadline - Date.now(), 60_000));
+		timer = setTimeout(() => tick(wait), Math.max(1, Math.min(wait.deadline - Date.now(), 60_000)));
 		timer.unref?.();
+	}
+
+	pi.on("agent_settled", async (_event, ctx) => {
+		const wait = waiting;
+		if (!wait || !current(wait) || wait.settled) return;
+		wait.settled = true;
+		wait.ctx = ctx;
+		// A hint identifies the actual limit. Set the timer now so a slow
+		// footer refresh cannot move the retry past the one-minute buffer.
+		const hint = usageRetryAt(wait.error, wait.failedAt);
+		if (hint !== undefined) schedule(wait, hint);
+		let usage: ProviderStatus | undefined;
+		try { usage = await freshUsage(ctx); } catch { /* Fall back to backoff. */ }
+		if (hint !== undefined || !current(wait)) return;
+		// Only fresh main windows count. A longer window's reset also resets
+		// shorter ones. Subscription Sharing can block at 98% (tasks/context.md).
+		const now = Date.now();
+		const resets = usage && !usage.stale ? usage.rows
+			.filter(row => row.bucket === undefined && row.resetAt !== undefined && Number.isFinite(new Date(row.resetAt).getTime()) && row.resetAt > now)
+			.map(row => row.resetAt!) : [];
+		schedule(wait, resets.length ? Math.min(...resets) : undefined);
 	});
 }
 
