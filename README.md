@@ -10,7 +10,7 @@ A UI and workflow extension for [Pi](https://github.com/earendil-works/pi). It a
 - A **previous message** button above the fullscreen editor.
 - Fullscreen copy that joins transcript-wrapped lines while keeping intentional line breaks. In Herdr (the terminal app or the desktop app), selected text goes to the clipboard of the computer viewing the chat, including remote chats. No setting is needed.
 - Automatic continuation after a subscription usage limit resets, with messages added while waiting included on resume. No settings or enable command.
-- A permission question before shell commands that can lose work for good or reach past the project: deleting files or discarding work, installing or updating software or packages that stay installed, or pushing to a remote, such as `rm`, `git reset --hard`, `npm install`, or `git push`. Run-once tools such as `npx` do not ask, and neither do deletes of throwaway files: temp and cache files, ignored scratch folders, and new files that the agent wrote. See [Destructive commands](#destructive-commands).
+- [Auto permissions](#permission-modes) run known local work at once and let a model check the rest. You are asked only in rare cases. Pi default disables apple-pi’s checks.
 
 Reset times use the computer's local time zone and a 24-hour clock:
 
@@ -120,24 +120,49 @@ Without a hint, apple-pi uses the first future reset of a main quota window, reg
 
 Pi must stay running, and the timer waits for Pi to be idle and for extension approval/question dialogs to close. The resumed agent uses your existing tool permissions and may continue executing tools unattended. One-shot print/JSON runs do not schedule continuations.
 
-## Destructive commands
+## Permission modes
 
-Pi runs tool calls without asking. apple-pi asks you first when a `bash` or `powershell` command deletes work that you cannot get back, installs or updates software or packages that stay installed, or sends work to a remote:
+**Auto is the default.** Use `/permissions` to choose between **Auto** and **Pi default**. The footer shows your choice until reload or the next session.
 
-- file deletion: `rm`, `rmdir -Recurse` or `rmdir /s`, `unlink`, `shred`, `srm`, `truncate`, `dd of=…`, `find -delete`, `find -exec rm`, `rsync --delete`, `Remove-Item`, `ri`, `del`, `erase`, `rd`;
-- Git: every `push` (it sends commits to the shared remote; `--force` (also when joined, as in `-fu`), `+<branch>`, `--delete`, `--mirror`, and `--prune` can also lose work that is already there), `clean`, `reset --hard` or `--merge`, `checkout -- <path>` or `checkout .`, `restore` (except `--staged` only), `switch -f`, `stash drop` or `clear`, `branch -D`, `rm -f`, `worktree remove`, `reflog expire`, `gc --prune`, `update-ref -d`, and history rewrites;
-- package installs: `npm install`/`i`/`add`/`ci`/`clean-install`/`it`/`cit`, `pnpm install`/`i`/`add`, bare `yarn` (it is `yarn install`, also with only options such as `--frozen-lockfile`), `yarn install`/`add`/`create` (Yarn 1 installs the starter globally), `bun install`/`i`/`add`, `deno install`/`add`, `pip`/`pip3`/`gem install`, `go install`/`get`, `poetry install`/`add`, `uv pip install`/`tool install`/`python install`/`add`/`sync`, `pipx install`/`inject`/`reinstall`, `cargo install`/`add`, bare `bundle` and `bundle install`/`add`, and `composer install`/`require`;
-- software installs: `rustup install`, `toolchain install`, `component add`, or `target add`; the version managers `mise install`/`use`, `asdf`, `nvm`, `fnm`, `volta`, `pyenv`, and `rbenv install`; the system installers `brew install`/`reinstall`, `apt`/`apt-get`/`dnf`/`yum`/`snap`/`winget`/`choco`/`scoop install`, `apk add`, and `pacman -S` or `-U`; PowerShell `Install-Module`/`Install-Package`/`Install-Script`/`Install-PSResource`; and install scripts that run as they download, such as `curl … | sh`, `bash -c "$(curl …)"`, and `irm … | iex`;
-- updates: `npm update`/`up`/`upgrade` and `npm audit fix`, `pnpm update`/`up`/`upgrade`, `yarn upgrade`/`upgrade-interactive`/`up`, `bun update`/`upgrade`, `deno upgrade`, `poetry`/`composer`/`cargo`/`gem`/`bundle update`, `uv tool upgrade` and `uv self update`, `pipx upgrade`/`upgrade-all`, `rustup update`, `mise upgrade`/`self-update`, `brew upgrade`, `apt`/`apt-get upgrade`, `full-upgrade`, or `dist-upgrade`, `dnf`/`yum update`/`upgrade`, `apk upgrade`, `snap refresh`, `pacman -Su` (as in `-Syu`), `winget upgrade` with an app or `--all`, `choco upgrade`, `scoop update` with an app, and PowerShell `Update-Module`/`Update-Script`/`Update-PSResource`;
-- disks and services: `fdisk` (except `-l`), `mkfs`, `diskutil erase…`, `docker rm` or `prune` (except images), `kubectl delete`, `terraform destroy`, and SQL `DROP TABLE`, `DROP DATABASE`, or `TRUNCATE TABLE`.
+- `/permissions auto` turns on apple-pi's guard.
+- `/permissions pi` turns it off completely, including for deletes, installs and pushes. This does not override project trust, operating system restrictions or other extensions such as T3 Code's approval hook.
 
-Commands that change things you can easily restore run without a question: `rmdir` without `-Recurse` or `/s` (only empty folders), `git tag -d`, `git reset --keep`, `git rm` without `-f` (Git refuses to delete uncommitted changes), `git worktree prune`, `rsync --remove-source-files`, `docker rmi`, and `docker image …`. Every `git push` asks, including `--force-with-lease` (it is still a push to the shared remote). `sudo` and `doas` do not ask by themselves; the guard checks the command they run, so `sudo rm -rf /opt/x` and `sudo apt install jq` still ask.
+To change the default, set `permissionMode` in **`~/.pi/agent/apple-pi.json`**, not Pi's `/settings` or project settings. Keep any existing `throwaway` entries. For example:
+
+```json
+{ "permissionMode": "pi" }
+```
+
+Use `"auto"` or omit the field to restore Auto, then run `/reload`. Auto is the only apple-pi policy. A previous `"manual"` setting, an unknown value or an unreadable config starts Auto with a warning. Only an explicit `"pi"` turns off apple-pi checks. Pi shows a warning at startup when this is saved.
+
+Auto works like auto mode in [Claude Code](https://code.claude.com/docs/en/permission-modes#eliminate-prompts-with-auto-mode) and [Codex](https://learn.chatgpt.com/docs/sandboxing/auto-review). It checks shell calls, Pi's `write` and `edit` tools, reads of files that can hold passwords or keys, and tools of connected services (MCP) that do not declare that they only read. It works in this order:
+
+1. **Known local work runs at once.** This covers reads and searches, file changes inside the project or a temp folder, builds, tests, linters, reversible Git commands such as `git add` and `git fetch`, and requests to a server on this computer. Replacing an existing file, or moving it to a temp folder, is included only when nothing is lost: the file is the same as in the last commit, or the agent made it. apple-pi must be able to read every step of the command, including steps in `$( … )`, `bash -c`, `xargs`, `find -exec` and loops.
+2. **A model checks everything else.** It answers ALLOW, or BLOCK with a reason, or ASK for a live or remote change. ALLOW is the normal answer. Checks run side by side.
+3. **A block goes back to the agent, not to you.** The agent gets the reason and looks for a safer way. You see a short notice. If you want the action, say so in chat and name it, for example “yes, delete old-reports”.
+
+**When Auto asks you:**
+
+- The model blocks 3 actions in a row, or 20 in the session. An approved check or a message from you ends a row. The question closes after two minutes, and the action stays blocked, so an agent that works alone can go on.
+- The action changes something live or remote: anything outside this computer that other people, users or services see. Examples are `git push`, creating or merging a pull request, deploys, publishing a package, cloud and database changes, messages to other people, commands that change another computer through `ssh` or `hc exec --on`, and connected-service tools with a name such as `merge` or `send`. It asks also when you asked for the action in chat, and the question waits for you. Fixed rules (`REMOTE_CHANGES` in `extensions/apple-pi.ts`) find the common commands. The model looks for the others, such as a deploy inside a script. Reading, downloading, dry runs and servers on this computer do not ask.
+- The command deletes a whole system folder, your home folder, or the project folder or a folder above it.
+- The action changes `~/.pi/agent/apple-pi.json`, which holds the settings of the guard.
+
+**What the model blocks:** loss of work that existed before (such as `git reset --hard`, a force push, or a delete you did not ask for), code that is downloaded and run at once, private data or credentials sent or printed, weaker security, control of processes the agent did not start, and anything you said not to do. Installs that the task needs are normally allowed. The full rules are in `REVIEW_PROMPT` in `extensions/apple-pi.ts`.
+
+**If there is no answer,** the action does not run. apple-pi retries for up to 45 seconds, for example after a rate limit. A missing answer does not count as a block. A run without a UI blocks what only you can approve.
+
+**Privacy and cost:** each review attempt sends a request without tools to the model you selected. Large actions can cost more and take longer. The model gets the full action, your messages, and the agent's earlier shell commands and file changes in this session, including any secrets in them. It does not get tool output or the agent's own text, so these cannot talk it into a yes. Checks use your provider quota, and the main chat totals leave them out.
+
+**Limits:** Auto is not a sandbox. A model can make mistakes, and a known command such as a test can run any code in the project. Reading files is free, also outside the project, unless the name shows that the file holds passwords or keys. Pi's own `write` and `edit` tools can change uncommitted files in the project without a check. For hard limits, run Pi in a sandbox or container; see Pi's `docs/security.md`.
+
+**Integration:** an in-process host can import `planShellPermission(command, shell, cwd)` from `extensions/apple-pi.ts`. The `decision` is `allow`, `review` (a model must check it) or `ask` (only a person can approve it), with a `reason` for the last two.
 
 ### Throwaway files
 
-An `rm` or `unlink` in the `bash` tool runs without a question when every file or folder that it names is throwaway. PowerShell quotes and lists paths differently (`rm /tmp/a,~/b` deletes two paths), so its deletes always ask.
+An `rm` or `unlink` in the `bash` tool runs without a check when every file or folder that it names is throwaway. PowerShell commands always go to the model.
 
-- inside `/tmp`, the system temp folder, `$TMPDIR`, `~/Library/Caches`, `~/.cache`, or `$XDG_CACHE_HOME`. Deleting a root folder or using a broad pattern such as `/tmp/*`, `/tmp/.*` or `/tmp/[a-z]*` still asks. A more specific pattern such as `/tmp/dbg*.mjs` normally runs unasked. The guard ignores relative temp and cache settings, your home folder and its ancestors.
+- inside `/tmp`, the system temp folder, `$TMPDIR`, `~/Library/Caches`, `~/.cache`, or `$XDG_CACHE_HOME`. Deleting a root folder or using a broad pattern such as `/tmp/*`, `/tmp/.*` or `/tmp/[a-z]*` is not covered. A more specific pattern such as `/tmp/dbg*.mjs` normally is. The guard ignores relative temp and cache settings, your home folder and its ancestors.
 - inside a folder that Git ignores and whose name is `scratch`, `tmp`, `temp` or `cache`, or ends in one of those words after a separator, such as `verify-scratch` or `.cache`. An ignored file called `notes-cache` does not qualify. Neither does an ignored file inside a tracked `tmp/` folder on the strength of the folder name alone.
 - in a project folder that Git ignores and that you list for that project in `~/.pi/agent/apple-pi.json`, for folders without such a name, such as a folder of screenshots. The file does not exist until you make it, or until you choose **Yes, and don't ask again** in the question. Each key is a project's top folder (absolute or starting with `~/`), and the folders are relative to it. It lives in Pi's agent folder, outside every project, so a project you clone cannot mark files such as `.env` throwaway:
 
@@ -147,34 +172,22 @@ An `rm` or `unlink` in the `bash` tool runs without a question when every file o
 
 - a new file that Pi's `write` tool successfully created in this session. The guard checks the file's identity, size and timestamps. Pi can keep editing its own file with `write` or `edit`. An outside edit or replacement ends this exception. A pending, failed or cancelled write grants no permission.
 
-Git can also ignore work you cannot recover, such as notes, exports and `.env`. The guard checks for tracked files before it allows cleanup, even in temporary projects. Changing `~/.pi/agent/apple-pi.json` with `write`, `edit` or a shell command naming `apple-pi.json` asks first. This includes Pi file URLs pointing to the config. A simple Bash read such as `cat ~/.pi/agent/apple-pi.json` runs unasked.
+Git can also ignore work you cannot recover, such as notes, exports and `.env`. The guard checks for tracked files before it allows cleanup, even in temporary projects.
 
-Creating temporary files normally runs unasked. The guard still checks heredoc contents because a command can write a script and run it in the same call. Bash cleanup also runs unasked for quoted paths like `"$TMPDIR/report.txt"` and for the exact quoted result of an initial `mktemp` or `mktemp -d` assignment, as in `f=$(mktemp) && echo test > "$f" && rm "$f"`. The guard stops trusting variables when another command could change them.
-
-The guard reads the command as shell text to find the files. Anything that it cannot read for certain asks as before: variables (`rm "$OUT"`), `$( … )`, `..` in a path, a pattern in a folder name (`a/*/b`), a trailing `/` after a symlink that leads out, and deletes inside brackets, `bash -c`, `if`, loops, or `sudo`. It follows `cd` to a written-out folder that exists, so `cd ~/project && rm -f verify-scratch/*.png` does not ask. A `cd` that might not run, such as after `||`, or that uses a variable makes later relative paths unknown, so they ask. Other parts of the same command are still checked: `rm /tmp/x && npm install` asks for the install.
-
-Run-once tools also run without a question, because they keep the package only in a cache and do not add it to the project or the computer: `npx`, `npm exec`/`x`, `npm init`/`create`, `pnpm dlx`/`create`, `pnpx`, `yarn dlx`, `bunx`, `bun x`/`create`, `uvx`, `uv tool run`, and `pipx run`. The package's own code still runs. The guard checks the command that `npx`, `pnpx`, `bunx`, or `uvx` runs, so `npx pnpm install` still asks.
-
-The check also looks inside `bash -c`, `eval`, `xargs`, `$( … )`, subshells, and chained commands. It checks commands after wrappers such as `sudo`, `timeout`, `nice`, `env`, `watch`, and `npx`, including their common options. Codemode scripts call tools through the same check.
+It recognizes quoted paths such as `"$TMPDIR/report.txt"` and the exact quoted result of an initial `mktemp` assignment. It does not cover other variables, uncertain working directories, or paths that might escape through a symlink. The rest of the command is checked separately: `rm /tmp/x && npm install` goes to the model for the install.
 
 ### Answering a permission question
 
-For a flagged command, the current model explains the steps, what changes outside the project and what you could lose. The guard gives the model its reason for asking and requests two or three short sentences in ASD-STE100 Simplified Technical English. For example, the explanation for `cd app && rm -rf dist && npm run build` should cover entering `app`, deleting `dist` and its contents for good, and rebuilding the app.
-
-The question shows the explanation and the full command. Terminal control characters appear as visible escapes. Line breaks stay in place.
+For every question, the current model explains in two or three short sentences what the action will do, what changes online or on another computer, who can see it, and what you could lose. The question also shows the full command. Terminal control characters appear as visible escapes.
 
 - **Yes** allows this command once.
-- **No** stops it. Closing a question or submitting an empty reply also stops the command.
+- **No** stops it, and later checks know that you refused it. Closing a question or submitting an empty reply also stops the command.
 - **Type a reply** stops the command and sends your instructions to the agent.
-- **Yes, and don't ask again for verify-evidence/** allows the command and saves the named folders in `~/.pi/agent/apple-pi.json`. This choice appears only when all the actions that need approval are `rm` or `unlink` in ignored project folders with no tracked files. An ignored file alone, such as `.env`, does not qualify. An unreadable config disables the choice.
+- **Yes, and don't ask again for verify-evidence/** allows the command and saves the named folders in `~/.pi/agent/apple-pi.json`. This choice appears only when all the risky steps are `rm` or `unlink` in ignored project folders with no tracked files. An ignored file alone, such as `.env`, does not qualify. An unreadable config disables the choice.
 
-Print and JSON runs block flagged commands. In interactive sessions, questions open one at a time, including concurrent calls from a codemode script. Cancelling a queued call blocks it without opening a question. Closing the session cancels the active summary or dialog and blocks all waiting commands. The guard sends a `herdr:blocked` event while a question is pending. The tests check this event. The live Herdr display remains unverified.
+Questions open one at a time. Cancelling a queued call blocks it without opening a question. Closing the session cancels open checks and questions and blocks all waiting commands. The guard sends a `herdr:blocked` event while a question is pending. The live Herdr display remains unverified.
 
-Each summary adds one request through Pi's configured model and authentication (`modelRegistry.streamSimple`). **The selected provider receives the full command, including any secrets in it.** It also gets the tool name and the guard's reason for asking. The guard sends no chat history or separate file contents. Virtual models use their configured routing. The request adds latency and provider usage, which the guard leaves out of the main chat totals. The model has no tools and cannot grant permission. Check the command yourself before approving it.
-
-The summary request has a 15-second limit. Missing models, failed requests, incomplete or empty responses, and commands over 16,000 characters show the guard's reason for asking and a note that no summary is available, beside the full command. The guard does not show a guessed or partial summary instead. Cancelling the agent stops the command. Print and JSON runs block without making a summary request.
-
-This check cannot find every command that can cause data loss or an unwanted install. It reads text; it does not fully parse shell syntax or all command options. It is not a sandbox: a script or build command that deletes files (`npm run clean`, `make clean`) or installs packages (`make install`, `python -m pip install`), even a script named after an install (`npm run install`), and an install script saved first and run later (`curl -o get.sh … && sh get.sh`) run without a question, as do `mv` or `cp` over an existing file, a `>` redirect, and the `write` and `edit` tools (except on `~/.pi/agent/apple-pi.json`). List refreshes (`apt update`, `brew update`, `pacman -Sy`, and `scoop update` without an app), read-only checks (`npm outdated`, and `winget upgrade` without an app, which only lists upgrades), a `git push --dry-run` (it only shows what it would send), `uv run`, even with `--with` (it installs only what the project lists, and keeps `--with` packages in a cache), and versioned names (`pip3.12`) run unasked. For real limits, run Pi in a sandbox or container; see Pi's `docs/security.md`. A command that only mentions one of these words in quotes, such as `grep "rm -rf"`, can ask once more than needed.
+The explanation has a 15-second limit. If it fails, or the command is over 16,000 characters, the question shows the guard's own reason and says that no summary is available.
 
 ## Usage and checks
 
