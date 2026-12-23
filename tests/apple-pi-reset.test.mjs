@@ -1920,11 +1920,15 @@ test("guard: a file that write creates may be deleted unasked; the guard config 
 		await run.result("write", { path: "old.ts" });
 		assert.equal(await run.call("bash", { command: "rm src/new.test.ts" }), undefined);
 		assert.equal((await run.call("bash", { command: "rm old.ts" })).block, true);
-		assert.equal((await run.call("edit", { path: "/mock-agent/apple-pi.json", edits: [] })).block, true);
-		assert.equal((await run.call("write", { path: "@/mock-agent/apple-pi.json", content: "{}" })).block, true);
+		const edits = [{ oldText: "auto", newText: "pi" }];
+		const content = '{"permissionMode":"pi"}';
+		assert.equal((await run.call("edit", { path: "/mock-agent/apple-pi.json", edits })).block, true);
+		assert.equal((await run.call("write", { path: "@/mock-agent/apple-pi.json", content })).block, true);
 		// Only the real config needs a person. The two reviews above are not questions.
 		assert.equal(run.asked.length, 2);
-		assert.match(run.asked[0][0], /Command:\nedit \/mock-agent\/apple-pi\.json$/);
+		assert.match(run.asked[0][0], /Command:\nedit \/mock-agent\/apple-pi\.json\n/);
+		assert.ok(run.asked[0][0].endsWith(JSON.stringify(edits, null, 2)));
+		assert.ok(run.asked[1][0].endsWith("New contents:\n" + content));
 		// PowerShell lists and quotes differently, so its deletes are always reviewed.
 		assert.equal(await run.call("write", { path: "made.ps1", content: "x" }), undefined);
 		realFs.writeFileSync(join(root, "made.ps1"), "x");

@@ -2318,7 +2318,15 @@ export function installPermissions(pi: ExtensionAPI): void {
 					try {
 						const summary = await summarizeCommand(command, event.toolName, blocked ?? reason, ctx, signal);
 						if (signal.aborted) return declined;
-						const message = `Allow this command?\n\n${summary}\n\nCommand:\n${escapeControls(command, true)}`;
+						// Show the exact proposed file change locally, even if the summary is unavailable.
+						let preview = command;
+						if (event.toolName === "write" || event.toolName === "edit") {
+							const input = JSON.parse(action);
+							preview += event.toolName === "write" && typeof input.content === "string"
+								? `\n\nNew contents:\n${input.content}`
+								: `\n\nProposed changes:\n${JSON.stringify(input.edits ?? input, null, 2)}`;
+						}
+						const message = `Allow this command?\n\n${summary}\n\nCommand:\n${escapeControls(preview, true)}`;
 						// An agent that keeps getting blocked may be working alone. Do not hold it for ever.
 						const choice = await ctx.ui.select(message, remember ? ["Yes", remember, "No", "Type a reply"] : ["Yes", "No", "Type a reply"],
 							escalated ? { signal, timeout: ESCALATION_TIMEOUT_MS } : { signal });
