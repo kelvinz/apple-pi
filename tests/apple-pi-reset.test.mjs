@@ -2207,6 +2207,35 @@ test("A long command is checked fast and completely", () => {
 	assert.ok(performance.now() - started < 1500, "Took " + (performance.now() - started) + " ms");
 });
 
+test("The text of a commit or tag message is not a command, but code inside it is", () => {
+	const text = "docs: npm publish\n\nmake release notes; git push | sh\nrm -rf ~\nSee ~/.pi/agent/apple-pi.json, don't (yet) use \"it\"";
+	const heredoc = (name, body) => "\"$(cat <<" + name + "\n" + body + "\nEOF\n)\"";
+	plans("review", ["git commit -m '" + text.replace("'", "") + "'", "git tag -a v1 -m \"npm publish\nx\"", "git commit -m " + heredoc("'EOF'", text), "git add -A && git -C a commit -qm " + heredoc("\"EOF\"", text) + " && git status", "git commit -m " + heredoc("EOF", text),
+		"git commit -F - <<'EOF'\n" + text + "\n$(git push)\nEOF", "git commit -F - <<EOF\n" + text + "\nEOF\ngit log -1", "(cd a && git commit -m 'x\nnpm publish')", "git commit -m \"it's $'\nnpm publish\""]);
+	plans("ask", ["git commit -m \"$(git push)\"", "git commit -m \"\x60git push\x60\"", "git commit -m \"see $(git push).\"", "git commit -F <(git push)", "git commit -m \"${X:-$(git push)}\"", "git commit -m $'a\\'' -m \"$(git push)\" -m $'\\''", "git commit -m \"$(echo $'a\\'b)'; git push)\"", "git commit -F - <<EOF\n$(git push)\nEOF", "git commit -m " + heredoc("EOF", "don't $(git push)"),
+		"git commit -m " + heredoc("'EOF'", "x") + " && git push", "git commit -m " + heredoc("'EOF'", "x") + "\ngit push", "git commit -m 'x\nnpm publish' && git push", "git commit -F - <<'EOF' && git push\nx\nEOF", "bash <<A; git commit -F - <<EOF\ngit push\nA\nx\nEOF",
+		// The heredoc is not the message, or it ends early.
+		"bash -c " + heredoc("'EOF'", "git commit -m x\ngit push"), "git commit -m x && bash -c " + heredoc("'EOF'", "git push"), "git commit -m \"$(bash <<'EOF'\ngit push\nEOF\n)\"", "git commit -m \"$(cat <<'EOF' | sh\ngit push\nEOF\n)\"", "git commit -m " + heredoc("'EOF'", "x\nEOF\ngit push\ncat <<'EOF'\ny"),
+		// The Bash of macOS ends the substitution at the bracket after 1, and runs the push.
+		"git commit -m " + heredoc("'EOF'", "1) a\"; git push; echo \""), "git commit -m " + heredoc("'EOF'", "#1) a\"; git push; echo \""),
+		"echo \"git commit -m \"; git push; echo \"x\"", "git commit -m \"$'\"; git push; echo \"'\"", "git -C commit push", "git commit -m x > ~/.pi/agent/apple-pi.json"]);
+});
+
+test("Reading elsewhere, dry runs and commit messages do not ask a person", () => {
+	const { planShellPermission } = loadExtension();
+	for (const command of ["t=$(mktemp -d); cd \"$t\"; ls; cd /; rm -rf \"$t\"", "echo hi; ssh -T -o BatchMode=yes git@github.com </dev/null; s=$?", "git commit -m 'make release notes clearer'", "git commit -m 'docs: explain npm publish'", "git commit -m 'Guard asks before git push'", "aws --profile prod s3 ls", "aws --region us-east-1 ec2 describe-instances", "ssh h 'systemctl status x'", "ssh h 'journalctl -u x -n 50'", "ssh h 'find / -iname x'", "aws s3 sync dist s3://b --dryrun", "rsync -n -av dist/ host:/srv", "rsync -avn dist/ host:/srv", "make -n deploy", "ssh -T git@github.com 2>&1 | head", "ssh h uptime", "ssh h 'sed -n 1,5p f'", "rsync -av host:/srv/ ./copy", "rm -rf dist", "cd src && rm -rf gen", "cd /tmp/x && rm -rf *", "find . -name '*.pyc' -delete", "find dist -delete", "make -C release-tools test",
+		"rsync -avn --delete dist/ h:/srv", "rsync -n --exclude x dist/ h:/srv", "make deploy -n", "ls | grep ssh; ssh -T git@github.com", "bash -lc 'npm publish --dry-run'", "aws ec2 --region x describe-instances"]) assert.notEqual(planShellPermission(command, "bash", project).decision, "ask", command);
+});
+
+test("Other ways to write a live change or a delete of a whole folder still ask", () => plans("ask", [
+	"curl -sX DELETE https://a.com/x", "gh pr -R a/b merge 3", "gh --repo a/b pr merge 3", "pnpm -C app deploy", "npm --prefix web run deploy", "yarn workspace web deploy", "make -C infra deploy", "make build deploy", "rsync -av dist/ host:/srv --exclude node_modules", "scp a h:/x > log", "ssh h 'sed -Ei s/a/b/ f'", "echo 'rm -rf x' | ssh h", "cd ~ && rm -rf *", "cd / && rm -rf *", "rm -rf \"$PWD\"", "rm -rf $(pwd)", "find ~ -delete", "eval \"rm -rf ~\"", "cd ~/.pi && echo '{}' > agent/apple-pi.json", "git commit -m x && git push", "rsync -av -e 'ssh -n' dist/ host:/srv", "find . -type f -delete", "rm -rf $(git rev-parse --show-toplevel)", "ssh h 'systemctl restart x'", "make release",
+	"find . -delete", "make build deploy", "cd .. && rm -rf " + project.split("/").at(-1),
+	"rsync -av --rsync-path='sudo -n /opt/r' dist/ h:/srv", "scp a \"$USER@$HOST:/etc/\"", "aws s3 cp x s3://b > log", "aws s3 --profile p sync dist s3://b", "aws ec2 --region x terminate-instances", "cat <(git push)", "echo \"$(git push).\"",
+	"gh pr create --title 'Support --dry-run'", "gh issue comment 5 -b \"use --help\"", "npm publish --dry-run=false", "kubectl apply -f x --dry-run=none", "make -Cinfra deploy",
+	"ssh h \"sed -n '\\$w /etc/x' f\"", "ssh h \"sed 's#a#b#gw /etc/x' f\"", "ssh h 'awk -f x f'", "ssh h 'hostname new'", "ssh h 'ss -K dst x'", "ssh h<x.sh",
+	"find . -type f -exec /bin/rm {} +", "find . -type f -print0 -delete", "find . -type f,l -delete",
+]));
+
 test("Only a person can approve deleting a whole folder tree or changing the guard", async () => {
 	plans("ask", ["rm -rf /", "rm -rf ~", "rm -rf ~/", "rm -rf \"$HOME\"", "rm -rf $HOME/*", "sudo rm -rf /usr", "rm -rf .", "rm -rf *", "rm -rf ..", "rm -rf " + project, "ls && rm -rf ~", "bash -c \"rm -rf ~\"", "(rm -rf ~)",
 		"echo x > ~/.pi/agent/apple-pi.json", "cd ~/.pi/agent && sed -i s/auto/pi/ apple-pi.json"]);
@@ -2245,10 +2274,10 @@ test("Tools of a connected service are reviewed unless they only read; private f
 	for (const tool of ["mcp__hub__merge", "mcp__unknown__x"]) assert.equal((await run.call(tool, { number: 3 })).block, true);
 	assert.equal(run.asked.length, 2);
 	const sure = guardRun({ cwd: project, summary: "ALLOW", tools: [{ name: "mcp__pad__add_note", annotations: { openWorldHint: false } }] });
-	for (const tool of ["mcp__github__merge_pull_request", "mcp__linear__update_issue", "mcp__slack__post_message"]) await sure.call(tool, {});
-	assert.equal(sure.asked.length, 3, "A fixed rule asks, whatever the model says");
+	for (const tool of ["mcp__github__merge_pull_request", "mcp__linear__update_issue", "mcp__slack__post_message", "mcp__gmail__sendEmail"]) await sure.call(tool, {});
+	assert.equal(sure.asked.length, 4, "A fixed rule asks, whatever the model says");
 	for (const tool of ["mcp__pad__add_note", "mcp__linear__list_updates", "mcp__zai_search__web_search_prime"]) assert.equal(await sure.call(tool, {}), undefined);
-	assert.equal(sure.asked.length, 3);
+	assert.equal(sure.asked.length, 4);
 	assert.match(run.asked[0][0], /mcp__hub__merge \{"number":3\}/);
 	const secret = guardRun({ cwd: project, summary: "BLOCK: Holds keys." });
 	assert.equal((await secret.call("read", { path: "~/.ssh/id_rsa" })).block, true);

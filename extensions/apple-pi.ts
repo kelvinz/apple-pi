@@ -1803,20 +1803,24 @@ function outsideWorkspace(path: string, root: string): boolean {
 }
 
 const OPTIONS = String.raw`(?:-\S+ )*`;
+const AWS_VALUE = "--(?:profile|region|output|endpoint-url|query) ";
+const AWS_OPTIONS = String.raw`(?:${AWS_VALUE}\S+ |-(?!${AWS_VALUE.slice(1)})\S+ )*`;
+const DRY_MAKE = "(?!make (?:.* )?-[Bks]*n(?: |$))";
 const DATA_CHANGE = "delete|drop|update|insert|alter|truncate|create|grant|revoke|set|del|flushall|flushdb|expire|rename";
 // Commands that change something other people, users or services see. Reading is not listed.
 // This list cannot be complete: the model asks for the changes that it cannot show.
 const REMOTE_CHANGES: [RegExp, string][] = ([
-	[String.raw`(?:gh|glab) (?:-R \S+ )?(?:pr|mr|issue|release|repo|secret|variable|workflow|run|gist|label|cache|project|ruleset|ssh-key|gpg-key) (?!(?:view|list|status|checks|diff|watch|download|clone|checkout|set-default)\b)[a-z]`, "Changes something on GitHub or GitLab that other people can see."],
+	[String.raw`(?:gh|glab) (?:(?:-R|--repo)[ =]\S+ )?(?:pr|mr|issue|release|repo|secret|variable|workflow|run|gist|label|cache|project|ruleset|ssh-key|gpg-key) (?:(?:-R|--repo)[ =]\S+ )?(?!(?:view|list|status|checks|diff|watch|download|clone|checkout|set-default)\b)[a-z]`, "Changes something on GitHub or GitLab that other people can see."],
 	[String.raw`gh api (?!graphql)(?=.*(?:-X|--method)[ =]?(?:POST|PUT|PATCH|DELETE)\b|(?!.*(?:-X|--method)[ =]?GET\b).* (?:-f|-F|--field|--raw-field|--input)\b)`, "Changes something on GitHub that other people can see."],
 	[String.raw`(?:npm|pnpm|yarn|bun|cargo|poetry|uv|lerna|gem|twine|docker|podman|helm) ${OPTIONS}(?:npm |image )?(?:publish|unpublish|deprecate|yank|push|upload)\b`, "Publishes a package or image, so other people can download it."],
-	[String.raw`(?:npm|pnpm|yarn|bun|make|just) (?:-\S+ |(?<=--filter )\S+ )*(?:run |run-script )?[\w:.-]*(?:deploy|release|publish)`, "Runs a project script whose name says that it deploys or publishes."],
+	[String.raw`${DRY_MAKE}(?:npm|pnpm|yarn|bun|make|just) (?:-\S+ |\w+=\S* |workspace |(?<=(?:--filter|-C|--dir|--prefix|--cwd|-F|-w|workspace) )(?!-|\w+=|workspace )\S+ )*(?:(?:run |run-script )(?:-\S+ |(?<=(?:--filter|-w) )(?!-)\S+ )*)?(?<!(?:--filter|-C|--dir|--prefix|--cwd|-F|-w|workspace) )[\w:.-]*(?:deploy|release|publish)`, "Runs a project script whose name says that it deploys or publishes."],
+	[String.raw`${DRY_MAKE}(?:make|just) (?:.* )?(?<!-[Cf] )[\w:.-]*(?:deploy|release|publish)`, "Runs a project script whose name says that it deploys or publishes."],
 	[String.raw`vercel(?! ${OPTIONS}(?:dev|build|ls|list|logs?|inspect|whoami|pull|link|login|help)\b| (?:--version|-v|--help|-h)\b| (?:env|domains|dns|project|alias) ls\b)`, "Changes a live site or its settings on Vercel."],
 	[String.raw`(?:wrangler|netlify|firebase|fly|flyctl|railway|supabase|eas|amplify|sam|cdk|serverless|sls|sst|pulumi|heroku|render|surge) (?:.* )?(?:\w+:)?(?:deploy|publish|rollback|promote|destroy|delete|remove|rm|up|push|submit|update|put|set|unset|scale|restart|migrate|apply|--remote)\b`, "Changes a live site or an online service."],
 	[String.raw`(?:terraform|tofu) ${OPTIONS}(?:apply|destroy|import|taint|state (?:rm|mv|push))\b`, "Changes servers and other online services."],
 	[String.raw`(?:kubectl|oc) (?:.* )?(?:apply|create|delete|edit|patch|replace|scale|rollout (?:restart|undo)|set|drain|cordon|exec|cp)\b`, "Changes an app that runs on a Kubernetes cluster."],
 	[String.raw`helm ${OPTIONS}(?:install|upgrade|uninstall|rollback)\b`, "Changes an app that runs on a Kubernetes cluster."],
-	[String.raw`aws ${OPTIONS}(?:s3 (?:rm|mv|mb|rb)\b|s3 (?:cp|sync) .*\ss3://\S+(?: -.*)?$|(?!s3 |configure |sso |sts )[\w-]+ (?!describe|list|get|head|help|wait|lookup|filter|query|scan|batch-get|tail|validate|estimate|simulate)[a-z])`, "Changes something in an AWS account."],
+	[String.raw`aws ${AWS_OPTIONS}(?:s3 ${AWS_OPTIONS}(?:rm|mv|mb|rb)\b|s3 ${AWS_OPTIONS}(?:cp|sync) .*\ss3://\S+(?: -.*| \d?>.*)?$|(?!s3 |configure |sso |sts )[a-z][\w-]* ${AWS_OPTIONS}(?!describe|list|get|head|help|wait|lookup|filter|query|scan|batch-get|tail|validate|estimate|simulate)[a-z])`, "Changes something in an AWS account."],
 	[String.raw`(?:gcloud|az) (?!config |auth |login)(?:\S+ )*?(?:deploy|create|delete|update|submit|start|stop|restart|reset|patch|(?:add|remove|set)-\S+)(?: |$)`, "Changes something in a cloud account."],
 	[String.raw`(?:docker|podman) (?:.* )?(?:push|--push|-H|--host|--context)\b`, "Changes images or containers on another computer or an online registry."],
 	[String.raw`(?:changeset|nx|turbo|lerna|semantic-release|fastlane|cap|goreleaser)(?: .*)?(?:publish|release|deploy)`, "Publishes a release that other people can use."],
@@ -1827,8 +1831,8 @@ const REMOTE_CHANGES: [RegExp, string][] = ([
 	[String.raw`(?:psql|mysql|mariadb|mongosh|redis-cli) (?=.*(?:-h |--host[ =]|://))(?!.*(?:localhost|127\.0\.0\.1)).*\b(?:${DATA_CHANGE}|${DATA_CHANGE.toUpperCase()}|(?:delete|insert|update)(?:One|Many))\b`, "Changes data in a database on another computer. It can be the live one."],
 	[String.raw`wget (?:.* )?--(?:post|method)`, "Sends data to an online service."],
 	[String.raw`prisma migrate (?:deploy|reset)\b`, "Changes the structure of a database, which can be the live one."],
-	[String.raw`(?:scp|rsync) (?:.*\s)?(?!-)\S+ (?:(?:scp|rsync)://\S+|(?:[\w.-]+@)?[\w.-]+:\S*)(?: -\S+)*$`, "Copies files to another computer."],
-	[String.raw`curl (?=.*(?:-X|--request)[ =]?(?:PUT|PATCH|DELETE)\b)(?!.*(?:localhost|127\.0\.0\.1))`, "Changes or deletes something on an online service."],
+	[String.raw`(?!rsync (?!(?:.* )?(?:-\w*e|--rsh|--rsync-path)\b)(?:.* )?-\w*n)(?:scp|rsync) (?:.*\s)?(?!-)\S+ (?:(?:scp|rsync)://\S+|[\w.@{}$-]+:\S*)(?: -.*| \d?>.*)?$`, "Copies files to another computer."],
+	[String.raw`curl (?=.*(?:-\w*X|--request)[ =]?(?:PUT|PATCH|DELETE)\b)(?!.*(?:localhost|127\.0\.0\.1))`, "Changes or deletes something on an online service."],
 ] as [string, string][]).map(([pattern, reason]) => [new RegExp("^" + pattern), reason]);
 
 // A tool of a connected service whose name says that it changes something, such as `mcp__github__merge_pull_request`.
@@ -1857,9 +1861,11 @@ function onlyReads(words: string[]): boolean {
 	const program = basename(all[at] ?? ""), args = all.slice(at + 1);
 	if (!program) return true;
 	if (all.some(w => w.includes(">"))) return false;
-	if (/^(?:sed|sort|find|tree|date|awk)$/.test(program) && args.some(a => /^-(?:i|o|s|-in-place|-output|-set|delete|exec|ok|fprint|fls)|system|\bw /.test(a))) return false;
+	const writes = ({ sed: /(?:^| )(?:-\w*[iI]|--in-place)|(?:^|[^a-zA-Z_-]|[^\w\s][gpI\d]+)[wWe](?: |$)/, awk: /(?:^| )-[fi]|system|getline|\|/, find: /(?:^| )-(?:delete|exec|ok|fprint|fls)/, sort: /(?:^| )(?:-\w*o|--o|--comp)/, tree: /(?:^| )-o/, date: /(?:^| )(?:-\w*s|--set)/, journalctl: /--(?:vacuum|rotate|flush|sync)/, hostname: /(?:^| )[^-]/, ss: /(?:^| )-\w*K/ } as Record<string, RegExp>)[program];
+	if (writes?.test(args.join(" "))) return false;
 	if (program === "git") return routineGit(args) && !/^(?:add|switch|checkout|restore|fetch)$/.test(args.find(a => !a.startsWith("-")) ?? "");
-	return READERS.has(program) || program === "pgrep" || KNOWN_COMMANDS.test([program, ...args].join(" "));
+	if (program === "systemctl") return /^(?:status|is-active|is-enabled|is-failed|show|cat|list-[\w-]+)$/.test(args.find(a => !a.startsWith("-")) ?? "");
+	return READERS.has(program) || /^(?:pgrep|journalctl|free|ss|netstat)$/.test(program) || KNOWN_COMMANDS.test([program, ...args].join(" "));
 }
 
 /** Why a command changes something live or remote, or undefined. A dry run changes nothing. */
@@ -1868,27 +1874,66 @@ function remoteChange(command: string): string | undefined {
 	if (/\[git,\s*push\b/.test(command.replace(/["']/g, ""))) return segmentReason(["git", "push"]);
 	let elsewhere = false;
 	// Redirects that write no file would only confuse the split at `&`.
-	for (const words of shellSegments(command.replace(/\d?>&\d|[\d&]?>>?\s*\/dev\/null|<\s*\/dev\/null/g, " "))) {
+	const text = command.replace(/\d?>&\d|[\d&]?>>?\s*\/dev\/null|<\s*\/dev\/null/g, " ");
+	// A dry run counts only as an option, not in quoted text such as a title.
+	const dryRun = /(?:^|\s)--(?:dry-?run(?!=(?:false|none)\b)|help)\b/;
+	const dry = dryRun.test(text.replace(/(?<!\s-\w*c\s*)(?:"(?:\\[^]|[^"\\])*"|'[^']*')/g, ""));
+	for (const words of shellSegments(text)) {
 		// Quotes are gone, so later steps can also run on the other computer.
 		const there = remoteShell(words);
 		elsewhere ||= !!there;
+		// Without a command, the other computer runs what it gets as input.
+		if (there && !there.length && /(?<!\|)\|(?!\|)[^|;&\n]*\bssh[ \t]+[\w@$-]|\bssh[^|;&\n]*</.test(text)) return "Runs a command on another computer that can change it.";
 		if (elsewhere && !onlyReads(there ?? words)) return "Runs a command on another computer that can change it.";
-		if (words.some(w => /^--(?:dry-run|help)\b/.test(w))) continue;
+		if (dry && words.some(w => dryRun.test(w))) continue;
+		const line = words.join(" ");
+		let end = -1;
 		for (const [at, word] of words.entries()) {
+			end += word.length + 1;
 			const program = basename(word).replace(/@.*$/, "");
 			if (program === "git") {
-				let i = at + 1;
-				while (words[i]?.startsWith("-")) i += GIT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
-				const push = words[i] === "push" || words[i] === "send-pack" || (/^(?:subtree|lfs)$/.test(words[i]) && words[i + 1] === "push");
-				if (push && !words.slice(i).includes("-n")) return segmentReason(["git", ...words.slice(i)]) ?? segmentReason(["git", "push"]);
+				const git = gitWords(words.slice(at + 1));
+				const push = git[0] === "push" || git[0] === "send-pack" || (/^(?:subtree|lfs)$/.test(git[0]) && git[1] === "push");
+				if (push && !git.includes("-n")) return segmentReason(["git", ...git]) ?? segmentReason(["git", "push"]);
+				// The rest is a message, not a command.
+				if (/^(?:commit|tag)$/.test(git[0])) break;
 				continue;
 			}
-			const line = [program, ...words.slice(at + 1)].join(" ");
-			const found = REMOTE_CHANGES.find(([pattern]) => pattern.test(line));
+			// Joining the words again for each word would take seconds for a long command.
+			const rest = program + line.slice(end);
+			const found = REMOTE_CHANGES.find(([pattern]) => pattern.test(rest));
 			if (found) return found[1];
 		}
 	}
 	return undefined;
+}
+
+// A message given as `$(cat <<'EOF' … EOF)`. The body ends at the first line that is only the name.
+const MESSAGE_HEREDOC = /\$(\(\s*cat\s*<<-?\s*(['"]?)(\w+)\2[ \t]*\n)((?:(?!\t*\3\n)[^\n]*\n)*)(\t*\3\n\s*\))/g;
+
+/** The command without the text of commit and tag messages, which is not code. What the shell runs inside a message stays. */
+function withoutMessages(command: string): string {
+	if (!/\bgit\b[^]*\b(?:commit|tag)\b/.test(command)) return command;
+	const runs = (text: string) => /\$\(|\x60/.test(text);
+	// Quotes and brackets in the text would confuse the parser, so blank it. The length stays the same.
+	const plain = command.replace(MESSAGE_HEREDOC, (all, open, quote, _name, body, close, at) => {
+		// The old Bash of macOS ends `$(…)` at the first loose bracket and runs the rest.
+		const end = closeBracket(command.replace(/#/g, " "), at + 1);
+		return (runs(body) && !quote) || (end >= 0 && end < at + all.length) ? all : "$" + open + body.replace(/[^\n]/g, " ") + close;
+	});
+	const bodies: HeredocBody[] = [];
+	const spans: [number, number, string][] = [];
+	for (const { start, end, words, redirects } of parseShell(plain, bodies) ?? []) {
+		const { words: texts, at } = unwrapCommand(words.map(w => w.text));
+		const message = basename(texts[at] ?? "") === "git" && /^(?:commit|tag)$/.test(gitWords(texts.slice(at + 1))[0]);
+		if (message) spans.push([start, end, ["git commit", ...redirects.map(r => plain.slice(r.start, r.end)), ...substitutions(plain.slice(start, end)).map(code => "\n" + code)].join(" ")]);
+		for (const { op } of redirects) {
+			const body = /^<<-?$/.test(op) && bodies.shift();
+			if (message && body && !(body.expands && runs(body.text))) spans.push([body.start, body.end, ""]);
+		}
+	}
+	for (const [start, end, code] of spans.sort((a, b) => b[0] - a[0])) command = command.slice(0, start) + code + command.slice(end);
+	return command;
 }
 
 /** What Auto does with a shell command. `review` means a model decides; `ask` means only a person can. */
@@ -1896,10 +1941,11 @@ export function planShellPermission(command: string, shell: string, cwd: string,
 	files = cwd && shell === "bash" ? throwawayFiles(cwd, new Set<string>()) : undefined): PermissionPlan {
 	const simple = files ? withoutThrowawayDeletes(command, files) : command;
 	if (shell === "bash" && routineCommand(simple, files)) return { decision: "allow" };
-	if (command.includes(GUARD_CONFIG) && /\.pi\/agent\b/.test(command + "\n" + cwd)) return { decision: "ask", reason: CONFIG_CHANGE };
-	const risk = commandReason(simple);
-	if (criticalDelete(simple, cwd || "/")) return { decision: "ask", reason: risk ?? "Deletes a whole system, home or project folder. You cannot get it back." };
-	const remote = remoteChange(simple);
+	const code = shell === "bash" ? withoutMessages(simple) : simple;
+	if (code.includes(GUARD_CONFIG) && /\.pi\b/.test(code + "\n" + cwd)) return { decision: "ask", reason: CONFIG_CHANGE };
+	const risk = commandReason(code);
+	if (criticalDelete(code, cwd || "/")) return { decision: "ask", reason: risk ?? "Deletes a whole system, home or project folder. You cannot get it back." };
+	const remote = remoteChange(code);
 	if (remote) return { decision: "ask", reason: remote };
 	return { decision: "review", reason: risk ?? "This is not on the list of known local commands." };
 }
@@ -1949,20 +1995,18 @@ function reviewHistory(ctx: ExtensionContext): { user?: string; agent?: string }
 		if (entry.type !== "message") continue;
 		const { message } = entry;
 		if (message.role === "user") {
-			const text = typeof message.content === "string" ? message.content
-				: message.content.map(part => part.type === "text" ? part.text : "[image]").join("\n");
-			if (userRoom > 0) history.push({ user: clip(text, Math.min(4000, userRoom)) });
-			userRoom -= text.length;
+			add("user", clip(typeof message.content === "string" ? message.content
+				: message.content.map(part => part.type === "text" ? part.text : "[image]").join("\n"), 4000));
 		} else if (message.role === "assistant") {
-			for (const part of [...message.content].reverse()) {
-				if (part.type !== "toolCall" || agentRoom <= 0 || ["read", "grep", "find", "ls"].includes(part.name)) continue;
-				const text = clip(`${part.name} ${JSON.stringify(part.arguments)}`, Math.min(1500, agentRoom));
-				history.push({ agent: text });
-				agentRoom -= text.length;
+			// Calls beside or after this one in the same message are not earlier actions. IDs can repeat in older messages.
+			const at = entry === newest ? message.content.findIndex(part => part.type === "toolCall" && part.id === callId) : -1;
+			for (const part of at < 0 ? message.content : message.content.slice(0, at)) {
+				if (part.type !== "toolCall" || ["read", "grep", "find", "ls"].includes(part.name)) continue;
+				add("agent", clip(`${part.name} ${JSON.stringify(part.arguments)}`, 1500));
 			}
 		}
 	}
-	return history.reverse();
+	return history;
 }
 
 /** One request to the current model, without tools. Undefined when there is no complete answer. */
@@ -1997,7 +2041,7 @@ async function summarizeCommand(command: string, shell: string, risk: string, ct
 const RETRY_DELAYS_MS = [0, 1000, 3000, 8000];
 
 /** A model's decision on one action. No answer never means yes, but it is not a finding either. */
-async function reviewAction(tool: string, action: string, concern: string, declined: string[], ctx: ExtensionContext, cancelledBy: AbortSignal): Promise<{ blocked?: string; ask?: boolean; noAnswer?: boolean }> {
+async function reviewAction(tool: string, action: string, concern: string, declined: string[], ctx: ExtensionContext, cancelledBy: AbortSignal, callId: string): Promise<{ blocked?: string; ask?: boolean; noAnswer?: boolean }> {
 	if (action.length > 40_000) return { blocked: "The action is too long to check. Split it into smaller steps.", noAnswer: true };
 	const input = { cwd: ctx.cwd, tool, action, concern, declined, history: reviewHistory(ctx) };
 	const signal = AbortSignal.any([cancelledBy, AbortSignal.timeout(45_000)]);
@@ -2007,8 +2051,8 @@ async function reviewAction(tool: string, action: string, concern: string, decli
 			if (delay) await waitForResult(new Promise(resolve => setTimeout(resolve, delay)), signal);
 			const verdict = await askModel(REVIEW_PROMPT, input, ctx, signal, 30_000, 1024);
 			if (verdict && /^ALLOW\.?$/.test(verdict)) return {};
-			const refusal = verdict && /^(ASK|BLOCK)\b:?\s*([^]*)$/.exec(verdict);
-			if (refusal) return { blocked: refusal[2].trim() || concern, ask: refusal[1] === "ASK" };
+			const refusal = verdict && /^\W*(ASK|BLOCK)\b[\s:*]*([^]*)$/i.exec(verdict);
+			if (refusal) return { blocked: refusal[2].trim() || concern, ask: refusal[1].toUpperCase() === "ASK" };
 		}
 	} catch { /* Cancelled or out of time. */ }
 	return { blocked: "The safety check gave no answer. This does not mean the action is unsafe. Try again later or continue with other work.", noAnswer: true };
@@ -2161,7 +2205,7 @@ export function installPermissions(pi: ExtensionAPI): void {
 			const hints = pi.getAllTools().find(tool => tool.name === event.toolName)?.annotations;
 			if (hints?.readOnlyHint) return undefined;
 			command = `${event.toolName} ${JSON.stringify(event.input)}`;
-			plan = { decision: hints?.openWorldHint !== false && SERVICE_CHANGE.test(event.toolName) ? "ask" : "review", reason: "Changes something in a connected service, where other people can see it." };
+			plan = { decision: hints?.openWorldHint !== false && SERVICE_CHANGE.test(event.toolName.replace(/([a-z])(?=[A-Z])/g, "$1_")) ? "ask" : "review", reason: "Changes something in a connected service, where other people can see it." };
 		} else return undefined;
 		if (plan.decision === "allow") return undefined;
 		const { reason } = plan;
