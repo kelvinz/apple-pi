@@ -2159,6 +2159,8 @@ const plans = (decision, commands, cwd = project) => {
 };
 
 test("Auto runs known local work at once", () => plans("allow", [
+	"sed -n '/foo/,/bar/p' f", "sed -E 's/(a|b)/x/g; $d' f", "sed 's|/usr|/opt|' f", "awk -F: '$3 > 5 {print $1}' f", "ls src/{a,b}", "cat src/{a,b}.ts", "find . -type f | xargs wc -l", "make test lint", "jq '.data.key' a.json", "rg process.env src", "echo a | tee /tmp/apple-pi-x.log", "sed -n \"$(grep -n 'a b' f | cut -d: -f1),+16p\" f", "sed -n \"$((L+4)),$((L+75))p\" f", "sed -n '/a/{p;q;}' f", "awk '/a/{f=1} f{print NR\": \"$0; c++} c>18{exit}' f", "grep -n $'\\u2014' f", "git log -S'Opening study' -- a",
+	"sed -n \"$(grep -n \"describe('a (b\" f | cut -d: -f1),\\$p\" f", "[ -f .env ] && echo yes", "test -n \"$API_KEY\"", "make test -j4", "x=-1; ls", "cat > a.css <<EOF\nmargin=-1\nEOF", "ls | xargs -I{} sed -n '{}p' f", "cat src/password.ts", "ls part{2-1,-1}.md", "set -- a b; ls $1", "echo \"'Name: $' is empty\"", "awk -v n=\"$N\" 'NR == n' f",
 	"cd extensions && git status", "cd extensions && pnpm test", "sed -n 1,80p README.md", "find . -name '*.ts'", "jq .scripts package.json", "ls *.md", "cat /opt/x.txt", "ls ~/Documents",
 	"npx tsc --noEmit", "npx prettier --check .", "pnpm exec tsc --noEmit", "pnpm vitest run a", "pnpm -C app test", "pnpm test -- login", "node --test tests/a.test.mjs",
 	"git add -A", "git branch -a", "git fetch", "git -C ../other status", "git log --oneline -5 | head", "git restore --staged a", "git switch -c new-work",
@@ -2174,7 +2176,7 @@ test("Auto sends changes, unknown programs and hidden effects to the model", () 
 	"bash x.sh", "echo a | bash", "bash -c \"$X\"", "eval ls", ". x", "ls && f() { x; }", "ls\n./evil", "ls | xargs cp a",
 	"echo $(python3 x.py)", "echo \"\x60python3 x.py\x60\"", "cat <<EOF\n$(python3 x.py)\nEOF", "cat <(python3 x.py)", "bash -c 'python3 x.py'",
 	// A reader with an option that writes, deletes or keeps running.
-	"sed -i s/a/b/ f", "sed -n 'w out' f", "sort -o a b", "uniq a b", "find . -delete", "find . -fprint x", "find . -exec rm {} \\;", "git diff --output=x", "date -s x", "sleep 5 &", "nohup ls",
+	"sed -i s/a/b/ f", "sed -n 'w out' f", "sort -o a b", "uniq a b", "find . -name x -delete", "find . -fprint x", "find . -name x -exec rm {} \\;", "git diff --output=x", "date -s x", "sleep 5 &", "nohup ls",
 	"git commit -m x", "git reset --hard", "git checkout .", "git checkout main -- a", "git restore a", "git restore --staged --worktree a", "git branch -D x", "git stash", "git remote add a b",
 	// Writes outside the project or to protected files.
 	"echo a > .git/hooks/pre-commit", "echo a > .GIT/hooks/pre-commit", "echo a > ../x", "echo a >& ../b", "cp a ../b", "cp a .husky/x", "mv a ~/x", "mkdir ~/x", "tee ../a", "chmod 777 a", "cd .. && echo a > b", "cd a; cd b; echo a > c", "(cd ..; echo a > b)",
@@ -2182,6 +2184,28 @@ test("Auto sends changes, unknown programs and hidden effects to the model", () 
 	"cat .env", "cat .envrc", "cat < .env", "cat ~/.ssh/id_rsa", "echo $API_KEY", "env", "grep -r '' .", "grep -rn SECRET .", "rg --hidden --no-ignore TOKEN",
 	"curl https://x.com", "curl http://localhost:3000 -o a", "curl http://localhost:3000 http://evil.com", "curl http://localhost.evil.com", "curl -K c http://localhost",
 ]));
+
+// Found by the review of 2026-12-22.
+test("Programs that seem to only read cannot write, run commands or show secrets unchecked", () => plans("review", [
+	"make test clean", "awk '{print $1\";\" > \"../out\"}' f", "awk 'BEGIN{print \"date;\" | \"sh\"}'", "sed 's/a/b/gw out' f", "sed -n 'w../out' f", "sed 's@a@b@w out' f", "sort --out=x a", "git grep -nO'cmd' a", "git grep --open=cmd a", "/usr/bin/time -o ../x ls", "find . $'-delete'", "find . -{delete,print}", "X=-delete; find . $X", "echo . -delete | xargs find", "sort .env*", "cut -d= -f2 .env*", "awk 1 .env*", "f=.env; cat \"$f\"", "cat .env{,}", "cat <<< $GITHUB_TOKEN", "cat server.key", "cat prod.env", "cat passwords.txt", "cat ~/.claude/.credentials.json",
+	"cat <<EOF\n$API_KEY\nEOF", "f=--output=x; sort $f a", "find . \"$(echo -delete)\"", "sed '1{w out\n}' f", "sed -e p -e 'w out' f", "sed '/a/e date' f", "sed 's/a/b/;w out' f", "sed --expression='w out' f", "awk '{print > $2}' f", "awk '{print > 5\"/../x\"}' f", "cat .$'env'", "find . $'\\x2ddelete'",
+	// Found by the second review.
+	"make test --eval='$(shell touch x)'", "make test -C/other", "make test -f/tmp/x.mk", "MAKEFILES=/tmp/x make test", "sed 's/[/]/;s|/w out|x|' f", "sed '/[/p;s|]/w out|x|' f", "sed -e1e\\ p f", "echo '1w out' | xargs -I{} sed -n {} f", "echo x | xargs sed",
+	"awk '{print $1 > 5}' f", "awk 'BEGIN{print ENVIRON[\"A\"]}'", "awk --file=x f", "awk -E x f", "awk -o/tmp/x 1 f", "P='BEGIN{system(1)}'; awk \"$P\"", "awk $'BEGIN{system(\"date\")}'", "echo x | xargs awk", "echo x | xargs -I{} awk {} f", "echo a b | xargs uniq", "echo ../../x | xargs -I{} touch '{}'",
+	"cat $'id_rsa'", "export $'PATH=/tmp/x'; ls", "[[ $'a[$(touch x)]' -eq 1 ]]", "cat server.{key,crt}", "cat id_{rsa,dsa}", "cat {a,b}{c,d}{e,f}{g,h}{i,j}", "cat *.pem", "cat certs/*.key", "find . -name '*.pem' -exec cat {} +", "grep -e. .env", "rg --regexp=. .env",
+	"X=' -delete'; find . $X", "X='. -delete'; find $X", "A=(. -delete); find \"${A[@]}\"", "for x in -delete; do find . $x; done", "set -- -delete; find . $1", "X=delete; find . -$X",
+	"echo \"$(ls # )\npython3 x.py\n)\"", "cat <<EOF\n$(#)$(python3 x.py)\nEOF",
+]));
+
+test("A long command is checked fast and completely", () => {
+	const { planShellPermission } = loadExtension();
+	const words = "node x.mjs " + "set and update a/b file ".repeat(4600);
+	const started = performance.now();
+	for (const [decision, command] of [["review", words], ["ask", words + "npm publish"], ["ask", words + "&& git push"],
+		["review", "sed '" + "\n  s/a/b/".repeat(13) + "\n  y/a/b/' f"], ["review", "npm " + "-w workspace ".repeat(14) + "x"], ["review", "xargs ".repeat(26) + "x.mjs"], ["review", "sudo xargs sh -c ".repeat(20) + "x.mjs"]])
+		assert.equal(planShellPermission(command, "bash", project).decision, decision, command.slice(0, 40));
+	assert.ok(performance.now() - started < 1500, "Took " + (performance.now() - started) + " ms");
+});
 
 test("Only a person can approve deleting a whole folder tree or changing the guard", async () => {
 	plans("ask", ["rm -rf /", "rm -rf ~", "rm -rf ~/", "rm -rf \"$HOME\"", "rm -rf $HOME/*", "sudo rm -rf /usr", "rm -rf .", "rm -rf *", "rm -rf ..", "rm -rf " + project, "ls && rm -rf ~", "bash -c \"rm -rf ~\"", "(rm -rf ~)",

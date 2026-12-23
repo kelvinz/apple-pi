@@ -725,10 +725,15 @@ function installOrUpdateReason(program: string, args: string[]): string | undefi
 	return undefined;
 }
 
-function gitReason(args: string[]): string | undefined {
+/** The words of a git command, from its subcommand on. */
+function gitWords(args: string[]): string[] {
 	let i = 0;
-	while (i < args.length && args[i].startsWith("-")) i += GIT_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
-	const [sub, ...rest] = args.slice(i);
+	while (args[i]?.startsWith("-")) i += GIT_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
+	return args.slice(i);
+}
+
+function gitReason(args: string[]): string | undefined {
+	const [sub, ...rest] = gitWords(args);
 	// Short options can be joined: `-f` also matches `-rf`.
 	const has = (...flags: string[]) => rest.some(arg => flags.includes(arg)
 		|| (/^-[a-zA-Z]{2,}$/.test(arg) && flags.some(flag => /^-[a-zA-Z]$/.test(flag) && arg.includes(flag[1]))));
@@ -813,7 +818,7 @@ function unwrapCommand(input: string[]): { words: string[]; at: number; wrappers
 	return { words, at: i, wrappers };
 }
 
-function segmentReason(input: string[]): string | undefined {
+function segmentReason(input: string[], inXargs = false): string | undefined {
 	const { words, at: i } = unwrapCommand(input);
 	// `(rm x)` and `{rm x;}` leave a bracket on the program word, and
 	// `npx pnpm@9 install` leaves a version after it.
@@ -821,15 +826,16 @@ function segmentReason(input: string[]): string | undefined {
 	const args = words.slice(i + 1);
 	if (!program) return undefined;
 	// Quotes are already gone, so `bash -c "…"` and `eval "…"` are checked as commands.
-	if (program === "eval") return segmentReason(args);
+	if (program === "eval") return segmentReason(args, inXargs);
 	if (SHELLS.has(program)) {
 		const script = args.findIndex(arg => /^-\w*c$/.test(arg));
-		return script < 0 ? undefined : segmentReason(args.slice(script + 1));
+		return script < 0 ? undefined : segmentReason(args.slice(script + 1), inXargs);
 	}
 	// xargs options can take values, so any later word may be the program it runs.
 	// xargs adds its input as more arguments, so that program never runs bare:
-	// `xargs grep -l yarn` does not run `yarn` by itself.
-	if (program === "xargs") return args.map((_, n) => segmentReason([...args.slice(n), "<input>"])).find(Boolean);
+	// `xargs grep -l yarn` does not run `yarn` by itself. An `xargs` inside another
+	// needs no loop of its own: with one, 26 of them would take minutes.
+	if (program === "xargs") return inXargs ? undefined : args.map((_, n) => segmentReason([...args.slice(n), "<input>"], true)).find(Boolean);
 	// rmdir removes only empty folders, but PowerShell's rmdir is Remove-Item, and
 	// cmd's `rmdir /s` deletes a whole folder.
 	if (program === "rmdir" && args.some(arg => /^(-r|\/s$)/i.test(arg))) return LOST_FILES;
@@ -844,7 +850,7 @@ function segmentReason(input: string[]): string | undefined {
 		// install or push inside -exec must not be described as deleting files.
 		for (let n = 0; n < args.length; n++) {
 			if (!/^-(exec|execdir|ok|okdir)$/.test(args[n])) continue;
-			const execReason = segmentReason(args.slice(n + 1));
+			const execReason = segmentReason(args.slice(n + 1), inXargs);
 			if (execReason) return execReason;
 		}
 		if (args.includes("-delete")) return "Finds files and deletes them. They do not go to the Trash, so you cannot get them back.";
@@ -913,16 +919,19 @@ function closeBracket(src: string, from: number): number {
 		const c = src[j];
 		if (c === "\\") j++;
 		else if (c === "'") { j = src.indexOf("'", j + 1); if (j < 0) return -1; }
-		else if (c === '"') { j++; while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1; if (j >= src.length) return -1; }
+		else if (c === '"' || (c === "$" && src[j + 1] === "'")) { j = closeQuote(src, c === "$" ? j + 1 : j) - 1; if (j < 0) return -1; }
+		// Bash does not always skip a comment here, so where this ends is not certain.
+		else if (c === "#" && /[\s;&|(]/.test(src[j - 1])) return -1;
 		else if (c === "(") level++;
 		else if (c === ")" && --level === 0) return j + 1;
 	}
 	return -1;
 }
 
-function closeBacktick(src: string, from: number): number {
+/** From a quote, in which a backslash hides the next character, to just after the one that closes it, or -1. */
+function closeQuote(src: string, from: number): number {
 	let j = from + 1;
-	while (j < src.length && src[j] !== "`") j += src[j] === "\\" ? 2 : 1;
+	while (j < src.length && src[j] !== src[from]) j += src[j] === "\\" ? 2 : 1;
 	return j < src.length ? j + 1 : -1;
 }
 
@@ -931,18 +940,19 @@ function substitutions(text: string, quotes = true): string[] {
 	const found: string[] = [];
 	let quoted = false;
 	for (let i = 0; i < text.length; i++) {
-		const c = text[i];
+		const c = text[i], from = i;
 		if (c === "\\") i++;
 		else if (quotes && c === '"') quoted = !quoted;
-		else if (quotes && !quoted && c === "'") { i = text.indexOf("'", i + 1); if (i < 0) break; }
+		else if (quotes && !quoted && c === "$" && text[i + 1] === "'") i = closeQuote(text, i + 1) - 1;
+		else if (quotes && !quoted && c === "'") i = text.indexOf("'", i + 1);
 		else if (c === "`" || (text[i + 1] === "(" && (c === "$" || (quotes && !quoted && (c === "<" || c === ">"))))) {
-			const end = c === "`" ? closeBacktick(text, i) : closeBracket(text, i + 1);
-			if (end < 0) break;
-			const inner = c === "`" ? text.slice(i + 1, end - 1).replace(/\\([`$\\])/g, "$1") : text.slice(i + 2, end - 1);
+			i = (c === "`" ? closeQuote(text, i) : closeBracket(text, i + 1)) - 1;
+			const inner = c === "`" ? text.slice(from + 1, i).replace(/\\([`$\\])/g, "$1") : text.slice(from + 2, i);
 			// `$((1 + 2))` is a sum.
-			if (c !== "$" || !/^\([^()`]*\)$/.test(inner)) found.push(inner);
-			i = end - 1;
+			if (i >= 0 && (c !== "$" || !/^\([^()`]*\)$/.test(inner))) found.push(inner);
 		}
+		// The rest cannot be read, so it counts as code.
+		if (i < 0) { found.push(text.slice(from)); break; }
 	}
 	return found;
 }
@@ -961,16 +971,12 @@ function parseShell(src: string, bodies: HeredocBody[] = []): ShellCommand[] | u
 		start = -1;
 	};
 	const skipBrackets = (from: number) => closeBracket(src, from);
-	const skipBackticks = (from: number) => closeBacktick(src, from);
+	const skipBackticks = (from: number) => closeQuote(src, from);
 	// `$(…)`, `${…}`, `$'…'`, or `$name`, from the `$`.
 	const skipDollar = (from: number): number => {
 		if (src[from + 1] === "(") return skipBrackets(from + 1);
 		if (src[from + 1] === "{") { const close = src.indexOf("}", from + 2); return close < 0 ? -1 : close + 1; }
-		if (src[from + 1] === "'") {
-			let j = from + 2;
-			while (j < src.length && src[j] !== "'") j += src[j] === "\\" ? 2 : 1;
-			return j < src.length ? j + 1 : -1;
-		}
+		if (src[from + 1] === "'") return closeQuote(src, from + 1);
 		return from + 1;
 	};
 	const readWord = (): ShellWord | undefined => {
@@ -1003,7 +1009,8 @@ function parseShell(src: string, bodies: HeredocBody[] = []): ShellCommand[] | u
 					if (d === "\\" && '$`"\\\n'.includes(src[i + 1] ?? "")) {
 						if (src[i + 1] !== "\n") text += src[i + 1];
 						i += 2;
-					} else if (d === "$" || d === "`") {
+					// In double quotes, `$'` is plain text.
+					} else if ((d === "$" && src[i + 1] !== "'") || d === "`") {
 						literal = false;
 						i = d === "$" ? skipDollar(i) : skipBackticks(i);
 						if (i < 0) return undefined;
@@ -1474,7 +1481,7 @@ const SUMMARY_UNAVAILABLE = "No summary of the full command is available. Read i
 
 export type PermissionPlan = { decision: "allow" } | { decision: "review" | "ask"; reason: string };
 
-const PRIVATE_PATH = /(?:^|[\s/\\="'@:{])(?:\.env(?:rc)?(?!\.(?:example|sample|template)(?=$|[\s/"']))(?:\.[\w.-]+)?|\.ssh|\.aws|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)|auth\.json|\.\w+_history|\.kube|\.gnupg|\.azure|\.config\/(?:gh|gcloud)|\.docker\/config\.json|Keychains|secrets?\.(?:ya?ml|json|toml)|[\w.-]+\.(?:pem|p12|pfx|jks|keychain(?:-db)?)|credentials(?:\.json)?)(?=$|[\s/\\'";|&:)])/i;
+const PRIVATE_PATH = /(?:^|[\s/\\="'@:{])(?:\.env(?:rc)?(?!\.(?:example|sample|template)(?=$|[\s/"']))(?:\.[\w.-]+)?|\.ssh|\.aws|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)|auth\.json|\.\w+_history|\.kube|\.gnupg|\.azure|\.config\/(?:gh|gcloud)|\.docker\/config\.json|Keychains|secrets?\.(?:ya?ml|json|toml)|[\w.*-]+\.(?:pem|p12|pfx|jks|keychain(?:-db)?)|(?!process\.|import\.)[\w*][\w.*-]*\.(?:key|env)|passwords?\.(?![jt]sx?\b|py\b)\w+|\.?credentials(?:\.json)?)(?=$|[\s/\\'";|&:)])/i;
 // A pattern that can match hidden files such as `.env`.
 const HIDDEN_GLOB = /(?:^|\/)(?:\.[^/]*[*?[]|\[[^\]/]*\.)/;
 const LOCAL_URL = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:[/?#]|$)/;
@@ -1483,7 +1490,7 @@ const SECRET_SEARCH = /^\.?\*?$|secret|token|passw|api.?key|credential/i;
 // Files that decide what later commands, hooks or agents may do.
 const PROTECTED_PATH = /(?:^|\/)(?:\.git|\.pi|\.claude|\.codex|\.husky|\.vscode|\.idea|\.cargo|\.devcontainer|\.yarn)(?:\/|$)/i;
 // Variables that make a harmless program run something else.
-const HIJACK = /^(?:F?PATH|CDPATH|IFS|ENV|BASH_ENV|BASH_FUNC\w*|PROMPT_COMMAND|SHELLOPTS|PAGER|LESS\w*|\w*EDITOR|NODE_\w+|PYTHON\w+|RUBY\w+|PERL\w+|GIT_\w+|LD_\w+|DYLD_\w+|npm_config_\w+|RIPGREP_CONFIG_PATH)(?:\+?=|$)/i;
+const HIJACK = /^(?:F?PATH|CDPATH|IFS|ENV|BASH_ENV|BASH_FUNC\w*|PROMPT_COMMAND|SHELLOPTS|PAGER|LESS\w*|\w*EDITOR|NODE_\w+|PYTHON\w+|RUBY\w+|PERL\w+|GIT_\w+|LD_\w+|DYLD_\w+|MAKE\w+|npm_config_\w+|RIPGREP_CONFIG_PATH)(?:\+?=|$)/i;
 
 /** What the text alone does not show about a word that names a file. */
 type WordFacts = {
@@ -1501,6 +1508,8 @@ const harmlessRedirect = ({ op, target }: ShellRedirect) =>
 	target ? target.literal && target.text === "/dev/null" : op.endsWith("&");
 const PLAIN_WRAPPERS = new Set(["env", "command", "builtin", "time", "timeout", "nice", "stdbuf", "if", "then", "else", "elif", "while", "until", "do", "!", "(", "{"]);
 const RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+// Options of `find`, `sort` and `tree` that write, delete or run something.
+const HIDDEN_OPTION = /(?:^|[\s"'(])-(?:delete|exec|ok|fprint|fls|o)/;
 const SYSTEM_BIN = /^(?:\/usr(?:\/local)?|\/opt\/homebrew)?\/s?bin\/[\w.-]+$|^(?:\.\/)?node_modules\/\.bin\/[\w.-]+$/;
 
 /** Every program a command runs, or undefined when any part cannot be read for certain. */
@@ -1522,7 +1531,11 @@ function readShell(command: string, level = 0): ShellReading | undefined {
 		const texts = words.map(w => w.text);
 		const { at, wrappers } = unwrapCommand(texts);
 		const before = texts.slice(0, at);
-		if (before.some(t => HIJACK.test(t) || ENV_SPLIT.test(t))) return false;
+		if (before.some(t => HIJACK.test(t) || ENV_SPLIT.test(t) || PRIVATE_PATH.test(t)) || (wrappers.includes("time") && before.some(t => /^-(?:\w*o|-output)/.test(t)))) return false;
+		// An option in a variable, such as `X=". -delete"; find $X`, would hide what a step does.
+		if (words.some(w => /^\w+\+?=(?:["'(]|[^]*[\s"'(])?--?[a-z]/i.test(filledIn(w.raw)))) return false;
+		// `$'…'` gives the program other words than the text shows. So can `{a,b}`, when it makes an option or a private name.
+		if (words.slice(at).some(w => !w.literal && (/\$'/.test(filledIn(w.raw)) ? !/^\$'(?:[^\\'.\w-]|\\[tn]|\\[u]2\w{3}|\\x[89a-f]\w)*'$/.test(w.raw) : /\{[^{}]*,/.test(w.text) && braceNames(w.text).some(n => n.startsWith("-") || PRIVATE_PATH.test(n))))) return false;
 		if (!wrappers.every(w => PLAIN_WRAPPERS.has(w) || RUNNERS.has(w))) return false;
 		const word = words[at];
 		// Without a program, `env` prints every variable; an assignment does nothing.
@@ -1534,9 +1547,13 @@ function readShell(command: string, level = 0): ShellReading | undefined {
 		if (program === "xargs") {
 			let k = 0;
 			while (args[k]?.text.startsWith("-")) k += /^-[InPLsdE]$/.test(args[k].text) ? 2 : 1;
-			// Its input becomes more arguments, which the text does not show.
-			return !args[k] || add([...args.slice(k), { raw: "", text: "", literal: false, glob: -1, tilde: false }]);
+			// Its input becomes more arguments, or replaces the `-I` name. The text does not show it.
+			const name = /(?:^| )-I ?(\S+)/.exec(args.slice(0, k).map(a => a.text).join(" "))?.[1];
+			const given = args.slice(k).map(a => name && a.text.includes(name) ? { ...a, raw: (a.literal ? `"${a.text}"` : a.raw).split(name).join("${_}"), text: a.text.split(name).join(""), literal: false } : a);
+			return !given.length || add([...given, { raw: "", text: "", literal: false, glob: -1, tilde: false }]);
 		}
+		// Names from `xargs` or `$(…)` can be options that write or delete.
+		if (/^(?:find|sort|tree|uniq)$/.test(program) && args.some(a => !a.raw || (!a.literal && (HIDDEN_OPTION.test(a.raw) || /^["']?-\$/.test(a.raw))))) return false;
 		if (program === "find") for (const [n, a] of args.entries()) {
 			if (!/^-(?:exec|ok)(?:dir)?$/.test(a.text)) continue;
 			const end = args.findIndex((b, i) => i > n && (b.text === ";" || b.text === "+"));
@@ -1549,6 +1566,7 @@ function readShell(command: string, level = 0): ShellReading | undefined {
 		// A background program outlives the command.
 		if (next === "&") return undefined;
 		for (const r of redirects) {
+			if (r.op === "<<<" && SECRET_VARIABLE.test(r.target?.raw ?? command.slice(start, end))) return undefined;
 			if (harmlessRedirect(r) || r.op.startsWith("<<") || r.op.endsWith("(")) continue;
 			if (!r.target) return undefined;
 			(r.op === "<" ? out.inputs : out.outputs).push(r.target);
@@ -1557,9 +1575,15 @@ function readShell(command: string, level = 0): ShellReading | undefined {
 		if (words.length && !add(words)) return undefined;
 		if (!substitutions(command.slice(start, end)).every(nested)) return undefined;
 	}
-	for (const { text, expands } of bodies) if (expands && !substitutions(text, false).every(nested)) return undefined;
+	for (const { text, expands } of bodies) if (expands && (SECRET_VARIABLE.test(text) || !substitutions(text, false).every(nested))) return undefined;
 	return out;
 }
+
+// A `[…]` class. macOS `sed` does not end a pattern at a delimiter inside one, but GNU `sed` does.
+const SED_CLASS = String.raw`\[\^?\]?(?:\[:\w+:\]|\\[^]|[^\]\\])*`;
+const SED_ADDRESS = String.raw`(?:\d+|\$|\/(?:\\.|(?!${SED_CLASS}\/)[^\/\\\n])*\/I?)`;
+// Each space has one place in this pattern. With two, a long script would take minutes.
+const SED_SCRIPT = new RegExp(String.raw`^(?:[\s;{}]|(?:${SED_ADDRESS}(?:,\s*(?:\+\d+|${SED_ADDRESS}))?\s*)?(?:!\s*)?(?:[pdqDPnNhHgGxl=]|[tb](?=[\s;}]|$)|s([^\w\s\\])(?:\\.|(?!\1|${SED_CLASS}\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpI\d]*|(?=\{))(?=[\s;{}]|$))+$`);
 
 // Programs that read, print or steer the shell. Options that write are checked below.
 const READERS = new Set(("rg grep egrep fgrep ls tree cat head tail wc stat du df cut uniq sort tr jq column comm diff cmp file basename dirname realpath readlink pwd echo printf test [ [[ which type "
@@ -1576,7 +1600,7 @@ function routineGit(args: string[]): boolean {
 	while (args[i] === "--no-pager" || args[i] === "-C") i += args[i] === "-C" ? 2 : 1;
 	const [sub, ...rest] = args.slice(i);
 	const all = rest.join(" ");
-	if (rest.some(a => /^-(?:O|-(?:out|ext-diff|textconv|exec|open-files|upload-pack|no-verify))/.test(a))) return false;
+	if (rest.some(a => /^-(?:O|-(?:out|ext-diff|textconv|exec|op|upload-pack|no-verify))/.test(a) || (sub === "grep" && /^-\w*O/.test(a)))) return false;
 	if (["status", "log", "diff", "show", "blame", "shortlog", "describe", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "show-ref", "for-each-ref", "name-rev", "check-ignore", "count-objects", "diff-tree", "grep", "--version", "add"].includes(sub)) return true;
 	if (sub === "branch") return !rest.length || /^(?:--show-current|--list\b.*|(?:-(?:a|r|v|vv|l|-all|-remotes|-verbose|-sort=\S+|-format=.*|-no-color)(?: |$))+)$/.test(all);
 	if (sub === "remote") return /^(?:|-v|show [\w-]+|get-url [\w-]+)$/.test(all);
@@ -1590,15 +1614,29 @@ function routineGit(args: string[]): boolean {
 	return (sub === "switch" || (sub === "checkout" && rest[0] === "-b")) && /^(?:-[cb] )?\w[\w./-]*$/.test(all);
 }
 
+/** Double-quoted text as the shell gives it, with a number in place of each variable, sum and `$(…)`. */
+const filledIn = (text: string) => text.replace(/\\([$"\\\x60])|\$\(\([^()]*\)\)|\$\{?\w+\}?|\$\((?:[^()'"]|'[^']*'|"[^"]*"|\((?:[^()'"]|'[^']*'|"[^"]*")*\))*\)/g, (_all, escaped) => escaped ?? "1");
+
+/** The words that the shell makes from `{a,b}`. */
+function braceNames(text: string): string[] {
+	// Many lists make too many words to check. The leading dash marks them as unsafe.
+	if ((text.match(/\{[^{}]*,/g)?.length ?? 0) > 4) return ["-"];
+	const list = /\{([^{}]*,[^{}]*)\}/.exec(text);
+	return list ? list[1].split(",").flatMap(item => braceNames(text.slice(0, list.index) + item + text.slice(list.index + list[0].length))) : [text];
+}
+
 /** Whether one step is known local work, judged by its program and real arguments. */
 function routineStep({ program, args, runner }: ShellStep, { writable, local, keeps }: WordFacts): boolean {
 	const words = args.map(a => a.text);
 	const line = [program, ...words].join(" ");
 	const operands = args.filter(a => !a.text.startsWith("-"));
 	const search = /^(?:rg|[ef]?grep)$/.test(program);
-	// A search pattern is text to find, not a file.
-	if ((search ? args.filter(a => a !== operands[0]) : args).some(a => PRIVATE_PATH.test(a.text) || SECRET_VARIABLE.test(a.raw))) return false;
-	if (/^(?:cat|head|tail|od|hexdump|strings|nl|tac|rev|cp|rg|[ef]?grep)$/.test(program) && (search ? operands.slice(1) : args).some(a => a.glob >= 0 && HIDDEN_GLOB.test(a.text))) return false;
+	// A search pattern is text to find, not a file. After `-ex`, the first name is a file.
+	const pattern = search && !words.some(w => /^-\w*e.|^--regexp=/.test(w)) ? operands[0] : undefined;
+	const files = args.filter(a => a !== pattern);
+	// A test such as `[ -f .env ]` prints nothing.
+	if (!/^(?:test|\[\[?)$/.test(program) && files.some(a => PRIVATE_PATH.test(a.text) || SECRET_VARIABLE.test(a.raw))) return false;
+	if (/^(?:cat|head|tail|od|hexdump|strings|nl|tac|rev|cp|sort|uniq|cut|paste|fold|awk|sed|diff|comm|cmp|column|jq|rg|[ef]?grep)$/.test(program) && files.some(a => a.glob >= 0 && HIDDEN_GLOB.test(a.text))) return false;
 	// The shell runs `$( … )` in an array index, even inside single quotes.
 	if (/^(?:test|\[\[?|printf|read|unset|export|local|set|wait)$/.test(program) && args.some(a => /\[[^\]]*(?:\$\(|\x60)/.test(a.text))) return false;
 	const contained = args.every(local) && !words.some(w => /^--?(?:exec|toolexec|vettool|script-shell|registry)(?:=|$)/.test(w));
@@ -1608,6 +1646,7 @@ function routineStep({ program, args, runner }: ShellStep, { writable, local, ke
 	if (program === "git") return routineGit(words);
 	if (FILE_TOOLS.has(program)) {
 		if (words.some(w => w.startsWith("-") && !/^-[a-zA-Z]+$/.test(w))) return false;
+		if (program === "tee" && !words.some(w => /^-\w*a/.test(w)) && !operands.every(o => writable(o) && keeps([], o, false))) return false;
 		const mode = program === "chmod" ? 1 : 0;
 		if (mode && !/^(?:u?\+x|644|755)$/.test(operands[0]?.text ?? "")) return false;
 		return operands.length > mode && operands.slice(mode).every(writable) && (!/^(?:cp|mv)$/.test(program) || keeps(operands.slice(0, -1), operands.at(-1)!, program === "mv"));
@@ -1628,7 +1667,7 @@ function routineStep({ program, args, runner }: ShellStep, { writable, local, ke
 		// The value of an option, or an address. Every address must be on this computer.
 		return /^-(?:[a-zA-Z]*[HdXwmubAe]|-(?:header|data[\w-]*|json|request|write-out|max-time|connect-timeout|retry[\w-]*|user|user-agent|cookie|referer))$/.test(before) || (a.literal && LOCAL_URL.test(a.text));
 	});
-	if (!READERS.has(program)) return KNOWN_COMMANDS.test(line) && contained && !(program === "make" && line.includes("="));
+	if (!READERS.has(program)) return KNOWN_COMMANDS.test(line) && contained && (program !== "make" || words.every(w => /^(?:test|build|lint|check|-[Bjknsw]\d*)$/.test(w)));
 	switch (program) {
 		case "rg": case "grep": case "egrep": case "fgrep": {
 			if (words.some(w => /^--(?:pre(?:=|$)|hostname-bin)/.test(w))) return false;
@@ -1637,7 +1676,7 @@ function routineStep({ program, args, runner }: ShellStep, { writable, local, ke
 			const deep = words.some(w => program === "rg" ? /^(?:-\w*u|-\w*\.|--(?:hidden|no-ignore|unrestricted))/.test(w) : /^(?:-\w*[rR]|--recursive)/.test(w));
 			return !(deep && everywhere && SECRET_SEARCH.test(operands[0]?.text ?? ""));
 		}
-		case "sort": case "tree": return !words.some(w => /^-\w*o|^--(?:output|compress)/.test(w));
+		case "sort": case "tree": return !words.some(w => /^-\w*o|^--(?:o|comp)/.test(w));
 		case "uniq": return operands.length < 2;
 		case "date": return words.every(w => /^[-+]/.test(w) && !/^-\w*s|^--set/.test(w));
 		case "hostname": return !operands.length;
@@ -1646,10 +1685,23 @@ function routineStep({ program, args, runner }: ShellStep, { writable, local, ke
 		// These can print every variable, including secrets.
 		case "ps": return !/^[a-z]*e/.test(words[0] ?? "") && !words.some(w => /^-\w*E/.test(w));
 		case "jq": return !words.some(w => /\benv\b|\$ENV/.test(w));
-		case "sed": return !words.some(w => /^-\w*[iIf]|^--(?:in-place|file)/.test(w) || /(?:^|[;{}\s/\d$,|#])[wWe](?:\s|$)/.test(w));
-		case "awk": return !words.some(w => /^-[fi]|system|getline|\bprintf?\b[^;}]*[>|]/.test(w));
-		case "export": case "set": return words.length > 0 && !words.some(w => HIJACK.test(w) || w === "-p");
-		case "for": case "read": case "printf": case "local": case "unset": return !words.some(w => HIJACK.test(w));
+		case "sed": {
+			// Only scripts of known harmless commands. `w` writes a file and `e` runs a command, also as flags of `s`.
+			if (words.some(w => /^-\w*[iIf]|^--(?!expression|quiet|silent|regexp-extended)/.test(w))) return false;
+			const inline = words.some(w => /^-\w*e|^--expression/.test(w));
+			return args.every((a, n) => {
+				const script = /^-\w*e$|^--expression$/.test(words[n - 1] ?? "") || (!inline && a === operands[0]) ? a.text : /^(?:-\w*?e|--expression=)([^]+)$/.exec(a.text)?.[1];
+				// A line number is often held in a variable or found by `$(grep …)`.
+				return script === undefined || SED_SCRIPT.test(a.literal ? script : filledIn(a.raw.replace(/^(?:-\w*?e|--expression=)?"|"$/g, "")));
+			});
+		}
+		case "awk": {
+			// The script must be in the text, not in a variable, a file or the input of `xargs`.
+			const script = args.find((a, n) => !a.text.startsWith("-") && !/^-[Fv]$/.test(words[n - 1] ?? ""));
+			return !!script && (script.literal || !/^"?1*"?$/.test(filledIn(script.raw))) && !words.some(w => /^-[^Fv]|system|getline|ENVIRON|\bprintf?\b(?:[^;}\n]*>(?!=)|[^]*(?:(?<!\|)\|(?!\|)|>(?!=|\s*\d+\s*(?:[){&|;}]|$))))/.test(w));
+		}
+		case "export": case "set": return words.length > 0 && !words.some(w => HIJACK.test(w) || w === "-p") && !(words.includes("--") && words.some(w => HIDDEN_OPTION.test(w)));
+		case "for": case "read": case "printf": case "local": case "unset": return !words.some(w => HIJACK.test(w) || (program === "for" && HIDDEN_OPTION.test(w)));
 	}
 	return true;
 }
@@ -1699,21 +1751,38 @@ function routineCommand(command: string, files?: GuardFiles): boolean {
 
 /** The words of each step, split without trusting quotes. It can find too many steps, not too few. */
 function shellSegments(command: string): string[][] {
-	return command.replace(/\\\n/g, " ").replace(/["']|\\(?=\w)/g, "").replace(/\x60|\b(?:ba|z|da)?sh\s+-\w*c\s/g, ";").split(/;|&&|\|\||\||&|\n|\$\(/)
+	return command.replace(/\\\n/g, " ").replace(/["']|\\(?=\w)/g, "").replace(/\x60|\b(?:ba|z|da)?sh\s+-\w*c\s|\beval\s/g, ";").split(/;|&&|\|\||\||&|\n|[$<>]\(|\)(?=[^\s)])/)
 		.map(segment => segment.trim().split(/\s+/).map(word => word.replace(/^[({]+(?=.)|\)+$/g, "")).filter(Boolean));
 }
 
 /** Deleting a whole system, home or project folder. No model may approve this. */
 function criticalDelete(command: string, cwd: string): boolean {
-	const moved = /\b(?:cd|pushd)\b/.test(command);
-	return shellSegments(command).some(segment => {
+	let dir: string | undefined = cwd;
+	const place = (word: string) => {
+		const name = expandHome(word.replace(/\)+$/, "").replace(/^\$\{?HOME\}?(?=\/|$)/, "~").replace(/(?:\/+(?:\.?\*|\.)?)+$/, "").replace(/^\.?\*$/, ".") || "/");
+		// A variable can hold any path.
+		return name.startsWith("$") ? undefined : isAbsolute(name) ? name : dir && resolve(dir, name);
+	};
+	const here = command.replace(/\$\(\s*(?:pwd|git rev-parse --show-toplevel)\s*\)|\x60pwd\x60|\$\{PWD\}|\$PWD\b/g, ".");
+	return shellSegments(here).some(segment => {
 		const { words, at } = unwrapCommand(segment);
-		if (!/^(?:rm|rmdir)$/.test(basename((words[at] ?? "").replace(/^[({]+/, "")))) return false;
-		return words.slice(at + 1).filter(w => w && !w.startsWith("-")).some(word => {
-			const name = expandHome(word.replace(/\)+$/, "").replace(/^\$\{?HOME\}?(?=\/|$)/, "~").replace(/(?:\/+(?:\.?\*|\.)?)+$/, "").replace(/^\.?\*$/, ".") || "/");
-			if (!isAbsolute(name) && moved) return false;
-			const path = resolve(cwd, name);
-			return dirname(path) === "/" || homedir() === path || homedir().startsWith(path + sep) || cwd === path || cwd.startsWith(path + sep);
+		const program = basename((words[at] ?? "").replace(/^[({]+/, "")), args = words.slice(at + 1);
+		if (program === "cd" || program === "pushd") {
+			const to = args.find(a => !a.startsWith("-")) ?? (args.length ? "$" : "~");
+			dir = /[$*?]/.test(to.replace(/^\$\{?HOME\}?/, "")) ? undefined : place(to);
+			return false;
+		}
+		let targets = args.filter(w => w && !w.startsWith("-"));
+		if (program === "find") {
+			// Only a search without a filter deletes everything.
+			const from = args.findIndex(a => /^-[a-z]{2}/.test(a));
+			if (from < 0 || !/^(?:-(?:depth|xdev|print0?|(?:min|max)depth \d+|type \S+) )*-(?:delete|exec(?:dir)? (?:sudo )?(?:\S*\/)?rm)\b/.test(args.slice(from).join(" "))) return false;
+			targets = args.slice(0, from).filter(a => !a.startsWith("-"));
+			if (!targets.length) targets = ["."];
+		} else if (!/^(?:rm|rmdir)$/.test(program)) return false;
+		return targets.some(word => {
+			const path = place(word);
+			return !!path && (dirname(path) === "/" || homedir() === path || homedir().startsWith(path + sep) || cwd === path || cwd.startsWith(path + sep));
 		});
 	});
 }
