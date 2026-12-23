@@ -2019,7 +2019,7 @@ test("guard: a delete in an ignored folder can be allowed for good, which lists 
 	}
 });
 
-function guardRun({ hasUI = true, answer = "Yes", confirmError, reply, inputError, summary = "Delete the dist folder and its contents.", summaryError, stopReason = "stop", model = { id: "test-model" }, signal, clock = {}, pending = false, defer = false, select, cwd, tools = [], state = { status: 200 } } = {}) {
+function guardRun({ hasUI = true, answer = "Yes", confirmError, reply, inputError, summary = "Delete the dist folder and its contents.", summaryError, stopReason = "stop", model = { id: "test-model" }, signal, clock = {}, pending = false, defer = false, select, cwd, known = [], tools = [], state = { status: 200 } } = {}) {
 	const extension = loadExtension({}, state, clock);
 	const handlers = new Map();
 	const signals = [];
@@ -2059,11 +2059,12 @@ function guardRun({ hasUI = true, answer = "Yes", confirmError, reply, inputErro
 	};
 	const branch = [];
 	const ctxFor = callSignal => ({
-		hasUI, model, cwd, sessionManager: { getBranch: () => branch }, signal: callSignal ?? signal,
+		hasUI, model, cwd, sessionManager: { getBranch: () => branch, getSessionId: () => "session" }, signal: callSignal ?? signal,
 		modelRegistry: {
+			find: (provider, id) => known.includes(id) ? { provider, id } : undefined,
 			streamSimple: (selected, context, options) => {
 				summaries.push({ selected, context, options });
-				if (typeof summary === "function") return { result: async () => ({ stopReason, content: [{ type: "text", text: await summary(JSON.parse(context.messages[0].content)) }] }) };
+				if (typeof summary === "function") return { result: async () => ({ stopReason, content: [{ type: "text", text: await summary(JSON.parse(context.messages[0].content), selected) }] }) };
 				return { result: async () => {
 					if (summaryError) throw summaryError;
 					if (pending) return new Promise(() => {});
@@ -2312,6 +2313,8 @@ test("A push that only the model can see asks at once and is not counted as a bl
 	assert.equal(run.asked.length, 4);
 	assert.match(run.summaries[1].context.messages[0].content, /pushes main to origin/, "The explanation includes what the check found");
 	assert.equal(options.timeout, undefined, "A push question waits for the person");
+	const refused = guardRun({ cwd: project, summary: "ASK: The script pushes main to origin.", answer: "No" });
+	assert.match((await refused.call("bash", bash("bash release.sh"))).reason, /^Command stopped\. The script pushes main to origin\. Permission was not given\./, "The agent learns the real reason");
 	const headless = guardRun({ cwd: project, summary: "ASK: Pushes.", hasUI: false });
 	assert.equal((await headless.call("bash", bash("bash release.sh"))).block, true);
 });
@@ -2337,6 +2340,87 @@ test("Auto judges an action by the person's messages and earlier actions, never 
 	assert.equal(input.cwd, project);
 	assert.equal(run.summaries[0].context.tools, undefined);
 	assert.deepEqual([run.asked.length, run.signals.length, run.notices.length], [0, 0, 0]);
+});
+
+test("Checks in one session share their start, so the provider can reuse it, and long history keeps the newest part", async () => {
+	const run = guardRun({ cwd: project, summary: "ALLOW" });
+	const sent = () => run.summaries.at(-1).context.messages[0].content;
+	const act = async n => {
+		const command = `node check${n}.mjs ${"x".repeat(1000)}`;
+		run.branch.push({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c" + n, name: "bash", arguments: { command } }] } });
+		assert.equal(await run.call("bash", bash(command), undefined, "c" + n), undefined);
+		return sent();
+	};
+	run.submit("Never touch the notes folder.");
+	let last = await act(0), reused = 0;
+	assert.deepEqual(asked(run).history, [{ user: "Never touch the notes folder." }], "The current action is not sent twice");
+	assert.equal(run.summaries[0].options.sessionId, "session-auto");
+	assert.equal(run.summaries[0].options.transport, "sse", "A kept WebSocket would stop `pi -p` from exiting");
+	for (let n = 1; n <= 40; n++) {
+		const next = await act(n);
+		if (next.startsWith(last.slice(0, last.indexOf('],"declined"')))) reused++;
+		const agent = asked(run).history.filter(h => h.agent);
+		const size = agent.reduce((sum, h) => sum + h.agent.length, 0);
+		assert.ok(size <= 18_000 && (n < 12 || size >= 12_000), String(size));
+		assert.match(agent.at(-1).agent, new RegExp("check" + (n - 1) + "\\."));
+		assert.equal(asked(run).history[0].user, "Never touch the notes folder.");
+		last = next;
+	}
+	assert.ok(reused >= 34, "Reused " + reused);
+	run.submit("Now fix the login page.");
+	await act(41);
+	assert.equal(asked(run).request, "Now fix the login page.", "The newest request stays next to the action");
+	for (let n = 0; n < 40; n++) run.submit("Request " + n + " " + "y".repeat(1000));
+	await act(42);
+	const said = asked(run).history.filter(h => h.user);
+	const size = said.reduce((sum, h) => sum + h.user.length, 0);
+	assert.ok(size >= 16_000 && size <= 24_000, String(size));
+	assert.match(said.at(-1).user, /^Request 39 /);
+	// Calls beside this one are not earlier actions. An ID can repeat in an older message.
+	run.branch.push({ type: "message", message: { role: "assistant", content: ["first", "second", "third"].map((name, i) => ({ type: "toolCall", id: ["b1", "c42", "b3"][i], name: "bash", arguments: { command: name } })) } });
+	await run.call("bash", bash("node second.mjs"), undefined, "c42");
+	const agent = asked(run).history.filter(h => h.agent).map(h => h.agent);
+	assert.match(agent.at(-1), /first/);
+	assert.match(agent.at(-2), /check42\./, "An older action with the same ID stays");
+});
+
+test("A cheaper model of the same provider checks; the chat model explains and steps in", async () => {
+	const known = ["glm-5.3-flash", "gpt-6.1-terra"];
+	const used = run => run.summaries.map(({ selected }) => selected.id);
+	for (const [provider, id, checker] of [["zai", "glm-5.4", "glm-5.3-flash"], ["openai-codex", "gpt-6.3-astra", "gpt-6.1-terra"], ["zai", "glm-5.3-flash", "glm-5.3-flash"], ["openai", "gpt-6.3-astra", "gpt-6.3-astra"], ["openai-codex", "gpt-6.2-sol", "gpt-6.2-sol"]]) {
+		const run = guardRun({ cwd: project, known, model: { provider, id }, answer: "No", summary: "ASK: Pushes main." });
+		await run.call("bash", bash("bash release.sh"));
+		assert.deepEqual(used(run), [checker, id], "Check, then explanation");
+		assert.ok(run.summaries.every(({ selected }) => selected.provider === provider), "Never another provider");
+	}
+	const model = { provider: "zai", id: "glm-5.4" };
+	const missing = guardRun({ cwd: project, model, summary: "ALLOW" });
+	assert.equal(await missing.call("bash", bash("node x.mjs")), undefined);
+	assert.deepEqual(used(missing), ["glm-5.4"], "Pi does not have the cheaper model");
+	const clock = { setTimeout: (fn, ms) => { if (ms < 10_000) queueMicrotask(fn); return 1; }, clearTimeout() {} };
+	const silent = guardRun({ cwd: project, known, model, clock, summary: (_input, selected) => selected.id === "glm-5.4" ? "ALLOW" : "" });
+	assert.equal(await silent.call("bash", bash("node x.mjs")), undefined);
+	assert.deepEqual(used(silent), ["glm-5.3-flash", "glm-5.3-flash", "glm-5.4"]);
+	// A model that hangs is stopped early enough for the chat model to answer within the 45 seconds.
+	const limits = [];
+	const hang = guardRun({ cwd: project, known, model, clock: { setTimeout: (fn, ms) => { limits.push(ms); if (ms <= 12_000) queueMicrotask(fn); return 1; }, clearTimeout() {} }, summary: (_input, selected) => selected.id === "glm-5.4" ? "ALLOW" : new Promise(() => {}) });
+	assert.equal(await hang.call("bash", bash("node x.mjs")), undefined);
+	assert.deepEqual(used(hang), ["glm-5.3-flash", "glm-5.3-flash", "glm-5.4"]);
+	assert.ok(limits.slice(0, -1).reduce((sum, ms) => sum + ms, 0) <= 30_000, String(limits));
+	const alone = [];
+	await guardRun({ cwd: project, summary: "ALLOW", clock: { setTimeout: (_fn, ms) => { alone.push(ms); return 1; }, clearTimeout() {} } }).call("bash", bash("node x.mjs"));
+	assert.deepEqual(alone, [30_000], "Without a cheaper model, a slow model keeps its time");
+	for (const answer of ["BLOCK: " + "x".repeat(3000), "**BLOCK:** No.", "Block: No.", "BLOCK: a\tb"]) {
+		const run = guardRun({ cwd: project, known, model, summary: (_input, selected) => selected.id === "glm-5.4" ? "ALLOW" : answer });
+		assert.equal((await run.call("bash", bash("node x.mjs"))).block, true, answer.slice(0, 20));
+		assert.deepEqual(used(run), ["glm-5.3-flash"], "A refusal in another form is still final");
+	}
+	const cut = guardRun({ cwd: project, stopReason: "length", summary: "BLOCK: This deletes" });
+	assert.equal((await cut.call("bash", bash("node x.mjs"))).block, true);
+	assert.equal(cut.summaries.length, 1, "A refusal that is cut off is final");
+	const clear = guardRun({ cwd: project, known, model, summary: (_input, selected) => selected.id === "glm-5.4" ? "ALLOW" : "BLOCK: No." });
+	assert.equal((await clear.call("bash", bash("node x.mjs"))).block, true);
+	assert.deepEqual(used(clear), ["glm-5.3-flash"], "A clear block is not asked again");
 });
 
 test("A block goes back to the agent; the third in a row asks the person", async () => {
@@ -2392,6 +2476,23 @@ test("No clear answer never allows an action, is retried, and does not lead to a
 	const long = guardRun({ cwd: project, summary: "ALLOW" });
 	assert.match((await long.call("bash", bash("node -e '" + "x".repeat(40_000) + "'"))).reason, /too long/);
 	assert.equal(long.summaries.length, 0);
+});
+
+test("A check ends after 45 seconds and leaves no timer", async () => {
+	const limits = [], timers = new Set(), over = new AbortController();
+	const clock = {
+		AbortSignal: { any: signals => AbortSignal.any(signals), timeout: ms => { limits.push(ms); return over.signal; } },
+		setTimeout: (_fn, ms) => { const timer = { ms }; timers.add(timer); return timer; }, clearTimeout: timer => timers.delete(timer),
+	};
+	const run = guardRun({ cwd: project, summary: "", clock });
+	const call = run.call("bash", bash("node x.mjs"));
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual([...timers].map(({ ms }) => ms), [1000], "It waits before the second try");
+	assert.deepEqual(limits, [45_000]);
+	over.abort();
+	assert.match((await call).reason, /gave no answer/);
+	assert.equal(run.asked.length, 0);
+	assert.equal(timers.size, 0, "An open wait would delay the exit of Pi");
 });
 
 test("Reviews run side by side, without a UI too, and a cancelled one never allows", async () => {

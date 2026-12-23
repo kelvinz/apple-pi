@@ -1987,11 +1987,29 @@ After ALLOW, write no reason.`;
 
 const clip = (text: string, limit: number) => text.length <= limit ? text : text.slice(0, limit * 0.7) + "\n[cut]\n" + text.slice(-limit * 0.3);
 
-/** The person's messages and the agent's actions. Never tool output or the agent's own reasoning. */
-function reviewHistory(ctx: ExtensionContext): { user?: string; agent?: string }[] {
+// How much history a check gets, in characters. It grows to `max`, then old entries go until `keep` is left.
+// Trimming in steps keeps the start the same between checks, so the provider can reuse it at a lower price.
+const HISTORY_ROOM = { user: { keep: 16_000, max: 24_000 }, agent: { keep: 12_000, max: 18_000 } };
+
+/** The person's messages and the agent's actions before this call. Never tool output or the agent's own reasoning. */
+function reviewHistory(ctx: ExtensionContext, callId: string): { user?: string; agent?: string }[] {
 	const history: { user?: string; agent?: string }[] = [];
-	let userRoom = 16_000, agentRoom = 12_000;
-	for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
+	const used = { user: 0, agent: 0 };
+	const add = (who: "user" | "agent", text: string) => {
+		history.push({ [who]: text });
+		used[who] += text.length;
+		if (used[who] <= HISTORY_ROOM[who].max) return;
+		for (let i = 0; i < history.length;) {
+			const old = history[i][who];
+			if (old === undefined) { i++; continue; }
+			if (used[who] - old.length < HISTORY_ROOM[who].keep) return;
+			used[who] -= old.length;
+			history.splice(i, 1);
+		}
+	};
+	const branch = ctx.sessionManager.getBranch();
+	const newest = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+	for (const entry of branch) {
 		if (entry.type !== "message") continue;
 		const { message } = entry;
 		if (message.role === "user") {
@@ -2009,20 +2027,25 @@ function reviewHistory(ctx: ExtensionContext): { user?: string; agent?: string }
 	return history;
 }
 
-/** One request to the current model, without tools. Undefined when there is no complete answer. */
-async function askModel(systemPrompt: string, input: object, ctx: ExtensionContext, cancelledBy: AbortSignal, timeoutMs: number, maxTokens: number): Promise<string | undefined> {
-	if (!ctx.model || cancelledBy.aborted) return undefined;
+/** One request to a model, without tools. Undefined when there is no complete answer. */
+async function askModel(model: ExtensionContext["model"], systemPrompt: string, input: object, ctx: ExtensionContext, cancelledBy: AbortSignal, timeoutMs: number, maxTokens: number): Promise<string | undefined> {
+	if (!model || cancelledBy.aborted) return undefined;
 	const controller = new AbortController();
 	const signal = AbortSignal.any([cancelledBy, controller.signal]);
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
-		const request = ctx.modelRegistry.streamSimple(ctx.model, {
+		const request = ctx.modelRegistry.streamSimple(model, {
 			systemPrompt,
 			messages: [{ role: "user", content: JSON.stringify(input), timestamp: Date.now() }],
-		}, { signal, maxTokens });
+			// A separate key lets OpenAI models reuse earlier checks without touching the chat's own cache.
+			// Plain requests: a WebSocket kept for this key would stop `pi -p` from exiting.
+		}, { signal, maxTokens, transport: "sse", disableContinuation: true, sessionId: `${ctx.sessionManager.getSessionId()}-auto` });
 		const result = await waitForResult(request.result(), signal);
-		if (result.stopReason !== "stop" || signal.aborted) return undefined;
 		const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim();
+		if (signal.aborted) return undefined;
+		// A refusal counts even when its reason is cut or too long.
+		if (systemPrompt === REVIEW_PROMPT && /^\W*(?:ASK|BLOCK)\b/i.test(text)) return escapeControls(clip(text, 2000), true);
+		if (result.stopReason !== "stop") return undefined;
 		// Never show partial output or terminal control sequences.
 		return !text || text.length > 2400 || escapeControls(text, true) !== text ? undefined : text;
 	} catch {
@@ -2034,27 +2057,51 @@ async function askModel(systemPrompt: string, input: object, ctx: ExtensionConte
 
 async function summarizeCommand(command: string, shell: string, risk: string, ctx: ExtensionContext, signal: AbortSignal): Promise<string> {
 	// Do not send a partial command: its missing tail could change its meaning.
-	const summary = command.length > 16_000 ? undefined : await askModel(COMMAND_SUMMARY_PROMPT, { shell, command, risk }, ctx, signal, 15_000, 512);
+	const summary = command.length > 16_000 ? undefined : await askModel(ctx.model, COMMAND_SUMMARY_PROMPT, { shell, command, risk }, ctx, signal, 15_000, 512);
 	return summary ?? `${risk}\n\n${SUMMARY_UNAVAILABLE}`;
 }
 
 const RETRY_DELAYS_MS = [0, 1000, 3000, 8000];
+// Chat models with a cheaper model of the same provider that passed the permission tests in tasks/auto-review-cost.md.
+// Only checks use it. The chat model still explains an action to the person.
+const CHECKERS: Record<string, string> = {
+	"zai/glm-5.4": "glm-5.3-flash",
+	"openai-codex/gpt-6.3-astra": "gpt-6.1-terra",
+};
+
+/** The model for checks: the cheaper one when Pi has it, else the chat model. */
+function checkerModel(ctx: ExtensionContext): ExtensionContext["model"] {
+	const chat = ctx.model;
+	const id = chat && CHECKERS[`${chat.provider}/${chat.id}`];
+	return (id && ctx.modelRegistry.find(chat.provider, id)) || chat;
+}
 
 /** A model's decision on one action. No answer never means yes, but it is not a finding either. */
 async function reviewAction(tool: string, action: string, concern: string, declined: string[], ctx: ExtensionContext, cancelledBy: AbortSignal, callId: string): Promise<{ blocked?: string; ask?: boolean; noAnswer?: boolean }> {
 	if (action.length > 40_000) return { blocked: "The action is too long to check. Split it into smaller steps.", noAnswer: true };
-	const input = { cwd: ctx.cwd, tool, action, concern, declined, history: reviewHistory(ctx) };
+	// What stays the same comes first, so the provider can reuse it.
+	const history = reviewHistory(ctx, callId);
+	// Far from the action, the request counts for less and the model gets too strict. So repeat the newest one.
+	const input = { cwd: ctx.cwd, history, declined, tool, concern, action, request: clip(history.findLast(entry => entry.user)?.user ?? "", 1000) };
 	const signal = AbortSignal.any([cancelledBy, AbortSignal.timeout(45_000)]);
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		// The agent's own requests can use up the provider's rate limit for a moment.
-		for (const delay of ctx.model ? RETRY_DELAYS_MS : []) {
-			if (delay) await waitForResult(new Promise(resolve => setTimeout(resolve, delay)), signal);
-			const verdict = await askModel(REVIEW_PROMPT, input, ctx, signal, 30_000, 1024);
+		for (const [attempt, delay] of (ctx.model ? RETRY_DELAYS_MS : []).entries()) {
+			if (delay) await waitForResult(new Promise(resolve => { timer = setTimeout(resolve, delay); }), signal);
+			// After two tries without a clear answer, the chat model decides. A clear answer is never asked again.
+			// The first tries are short, so that a model that hangs leaves time for the chat model.
+			const first = attempt < 2;
+			const checker = first ? checkerModel(ctx) : ctx.model;
+			const verdict = await askModel(checker, REVIEW_PROMPT, input, ctx, signal, checker === ctx.model ? 30_000 : 12_000, 1024);
 			if (verdict && /^ALLOW\.?$/.test(verdict)) return {};
 			const refusal = verdict && /^\W*(ASK|BLOCK)\b[\s:*]*([^]*)$/i.exec(verdict);
 			if (refusal) return { blocked: refusal[2].trim() || concern, ask: refusal[1].toUpperCase() === "ASK" };
 		}
-	} catch { /* Cancelled or out of time. */ }
+	} catch { /* Cancelled or out of time. */ } finally {
+		// A wait that is still open would delay the exit of Pi.
+		clearTimeout(timer);
+	}
 	return { blocked: "The safety check gave no answer. This does not mean the action is unsafe. Try again later or continue with other work.", noAnswer: true };
 }
 
@@ -2209,7 +2256,7 @@ export function installPermissions(pi: ExtensionAPI): void {
 		} else return undefined;
 		if (plan.decision === "allow") return undefined;
 		const { reason } = plan;
-		const declined = { block: true as const, reason: `Command stopped. ${reason} Permission was not given. Do not try another way to run it. Ask the user first.` };
+		let declined = { block: true as const, reason: `Command stopped. ${reason} Permission was not given. Do not try another way to run it. Ask the user first.` };
 		const action = JSON.stringify(event.input);
 		const cwd = ctx.cwd;
 		const unchanged = () => mode === "auto" && ctx.cwd === cwd && action === JSON.stringify(event.input);
@@ -2225,7 +2272,7 @@ export function installPermissions(pi: ExtensionAPI): void {
 		let blocked: string | undefined, escalated = false;
 		if (plan.decision === "review") {
 			const input = SHELL_TOOLS.has(event.toolName) ? command : action;
-			const verdict = await reviewAction(event.toolName, input, reason, refused.slice(-10), ctx, signal);
+			const verdict = await reviewAction(event.toolName, input, reason, refused.slice(-10), ctx, signal, event.toolCallId);
 			blocked = verdict.blocked;
 			if (signal.aborted || !unchanged()) return declined;
 			if (!blocked) {
@@ -2237,6 +2284,8 @@ export function installPermissions(pi: ExtensionAPI): void {
 				inTotal++;
 			}
 			escalated = !verdict.ask;
+			// Tell the agent what the check found, not the first guess.
+			if (blocked) declined = { ...declined, reason: declined.reason.replace(reason, () => blocked!) };
 			if (!ctx.hasUI || verdict.noAnswer || (!verdict.ask && inARow < BLOCKS_IN_A_ROW && inTotal < BLOCKS_IN_TOTAL)) {
 				if (ctx.hasUI) ctx.ui.notify(escapeControls(`Auto blocked: ${clip(command, 200)}\n${blocked}`, true), "info");
 				return { block: true, reason: `Auto blocked this action. ${blocked}\n\nFind a safer way, or go on with the rest of the task. Do not work around this block. If the task needs this exact action, tell the user at the end what you need and why. Their reply can allow it.` };
