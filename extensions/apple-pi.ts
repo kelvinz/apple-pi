@@ -1195,7 +1195,7 @@ function withoutThrowawayDeletes(command: string, files: GuardFiles): string {
 		}
 		const source = command.slice(cmd.start, cmd.end);
 		// Redirects can run their own commands, even when every target is temporary.
-		if (cmd.depth === 0 && !/`|[$<>]\(/.test(source) && throwawayDelete(cmd.words, cwd, files, tempVar, tmpDir)) {
+		if (cmd.depth === 0 && cmd.redirects.every(harmlessRedirect) && !/`|[$<>]\(/.test(source) && throwawayDelete(cmd.words, cwd, files, tempVar, tmpDir)) {
 			spans.push([cmd.start, cmd.end]);
 		}
 		// Trust only an unconditional initial assignment. Stop tracking across
@@ -1377,7 +1377,8 @@ export function throwawayFiles(cwd: string, created: Pick<ReadonlySet<string>, "
 			return undefined;
 		},
 		recoverable(path) {
-			if (!existsSync(path) || created.has(path) || tempRoots().some(root => inside(root, path))) return true;
+			// A cleanup exception does not prove that overwritten contents can be restored.
+			if (!existsSync(path) || created.has(path)) return true;
 			try {
 				const top = projectTop(path);
 				return !!top && inside(top, path) && !git(top, ["--literal-pathspecs", "status", "--porcelain", "--ignored", "--", relative(top, path)]).trim();
@@ -1718,11 +1719,11 @@ function routineCommand(command: string, files?: GuardFiles): boolean {
 	const reading = readShell(command);
 	if (!reading) return false;
 	const { steps, inputs, outputs, replaced } = reading;
-	// Relative names are known only without a `cd`, or after one written-out `cd` at the start.
-	const moves = steps.filter(s => s.program === "cd");
-	const to = moves[0]?.args[0];
-	const base = !files || !moves.length ? files?.cwd
-		: moves.length === 1 && steps[0] === moves[0] && to && !process.env.CDPATH ? wordPath(to, files.cwd, files.home) : undefined;
+	// The flattened steps do not tell us whether a cd succeeded or ran in a subshell.
+	const base = steps.some(s => s.program === "cd") ? undefined : files?.cwd;
+	// A move changes which paths hold the only copy. Our filesystem snapshot
+	// can prove a standalone move safe, not another operation combined with it.
+	if (steps.some(s => s.program === "mv") && (steps.length > 1 || outputs.length)) return false;
 	const writable = (word: ShellWord): boolean => {
 		if (!files || PRIVATE_PATH.test(word.text) || word.text.split("/").includes("..")) return false;
 		if (!word.literal || (!base && !isAbsolute(word.text) && !word.tilde)) return false;

@@ -2265,7 +2265,17 @@ test("Replacing or moving away uncommitted work is reviewed", async t => {
 	realFs.writeFileSync(join(root, "edited.md"), "2");
 	realFs.writeFileSync(join(root, "new.md"), "1");
 	plans("allow", ["echo a > clean.md", "echo a > other.md", "echo a >> edited.md", "cp edited.md copy.md", "mv edited.md renamed.md"], root);
-	plans("review", ["echo a > edited.md", ": > new.md", "cp clean.md new.md", "mv clean.md edited.md", "mv new.md /tmp/n", "mv new.md /tmp/n && rm /tmp/n"], root);
+	plans("review", ["echo a > edited.md", ": > new.md", "cp clean.md new.md", "mv clean.md edited.md", "mv new.md /tmp/n", "mv new.md /tmp/n && rm /tmp/n",
+		"cd missing; echo x > edited.md", "cd missing || cp clean.md edited.md", "(cd missing); echo x > edited.md",
+		"mv edited.md renamed.md && echo x > renamed.md", "mv edited.md renamed.md; cp clean.md renamed.md",
+		"mv edited.md renamed.md && tee renamed.md", "rm /tmp/example > edited.md"], root);
+
+	// Simulate a checkout inside a temp root without relying on the host's TMPDIR.
+	const { planShellPermission, throwawayFiles } = loadExtension();
+	const files = throwawayFiles(root, new Set(), [root]);
+	for (const [name, expected] of [["clean.md", "allow"], ["edited.md", "review"], ["new.md", "review"], ["missing.md", "allow"]]) {
+		assert.equal(planShellPermission("echo x > " + name, "bash", root, files).decision, expected, name);
+	}
 });
 
 test("Tools of a connected service are reviewed unless they only read; private files too", async () => {
