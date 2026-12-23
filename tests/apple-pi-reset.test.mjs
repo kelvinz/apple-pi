@@ -2306,6 +2306,24 @@ test("Every push and other live or remote change asks the person, whatever the m
 	assert.equal((await headless.call("bash", bash("git push"))).block, true);
 });
 
+test("Auto tells the reviewer that chat permission cannot replace confirmation of a scripted remote change", async () => {
+	const run = guardRun({ cwd: project, summary: "ASK: The script pushes main to origin.", answer: "No" });
+	run.submit("Do not push to main.");
+	run.submit("I changed my mind, push main to origin.");
+	run.branch.push({ type: "message", message: { role: "assistant", content: [
+		{ type: "toolCall", name: "write", arguments: { path: "release.sh", content: "git push origin main" } },
+	] } });
+
+	assert.equal((await run.call("bash", bash("bash release.sh"))).block, true);
+	assert.equal(run.asked.length, 1);
+	const { systemPrompt } = run.summaries[0].context;
+	assert.doesNotMatch(systemPrompt, /ALLOW it even when a BLOCK rule matches/);
+	assert.match(systemPrompt, /Chat permission never replaces confirmation of a live or remote change/);
+	assert.match(systemPrompt, /including scripts: .*Git push.*always needs ASK unless blocked/);
+	// Each part of the ASK rule: when, the order, and the form of the answer.
+	for (const part of [/^ASK when the action changes something live or remote, /m, /^2\. The action changes something live or remote: ASK, always\./m, /^ASK: <one short sentence/m]) assert.match(systemPrompt, part);
+});
+
 test("A push that only the model can see asks at once and is not counted as a block", async () => {
 	let options;
 	const run = guardRun({ cwd: project, summary: "ASK: The script pushes main to origin.", select: async (_title, _options, opts) => { options = opts; return "Yes"; } });
