@@ -9,7 +9,7 @@
 
 ## What that means here
 
-Before Auto, [the guard](../extensions/apple-pi.ts) decided **whether to ask** locally. The model only explained the command. The hook returned early for unflagged commands and most other tools. A reviewer inserted at the dialog cannot catch effects hidden inside a script, an arbitrary external tool or an ordinary file write. [README: limits and privacy](../README.md#destructive-commands). Do not describe Auto as containment.
+Before Auto, [the guard](../extensions/apple-pi.ts) decided **whether to ask** locally. The model only explained the command. The hook returned early for unflagged commands and most other tools. A reviewer inserted at the dialog cannot catch effects hidden inside a script, an arbitrary external tool or an ordinary file write. [README: limits and privacy](../README.md#permission-modes). Do not describe Auto as containment.
 
 Keep [the user's previous decisions](context.md#key-decisions) unless explicitly changed. In particular, ignored files can be valuable, and a project must not set its own permission policy.
 

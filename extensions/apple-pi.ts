@@ -27,10 +27,11 @@
  * 7. Usage-limit errors automatically resume after reset + one minute.
  *    Messages submitted while waiting join the thread without starting a turn.
  *    Timers belong only to the running session and are cleared on shutdown.
- * 8. Shell commands that delete files or discard work, install or update
- *    software or packages that stay installed, or push to a remote ask first,
- *    one question at a time. Run-once tools such as npx do not ask. Print and
- *    JSON runs block them. A blocked-state event is sent to Herdr meanwhile.
+ * 8. Auto permissions: known local work runs at once and a model checks the
+ *    rest. A block goes back to the agent. A person is asked for live or remote
+ *    changes, for deletes of a whole system, home or project folder, for changes
+ *    to the guard settings, and after repeated blocks. Without a UI, these are
+ *    blocked. A blocked-state event is sent to Herdr while a question is open.
  *
  * Plan data refreshes when you send a message, after each turn, when the
  * agent settles, when you change model, and on /usage, but not more than
