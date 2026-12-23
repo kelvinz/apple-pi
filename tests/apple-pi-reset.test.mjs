@@ -2835,13 +2835,14 @@ test("guard queue: concurrent calls settle in order with Pi's real extension sel
 	const blocked = [];
 	const added = [];
 	// Inherit the real lifecycle helpers so this mock cannot omit a newly used
-	// helper such as pushExtensionDialog; only terminal/session state is fake.
+	// helper such as pushExtensionDialog; only terminal/session state is fake. The
+	// fakes must still provide every method those helpers call, such as invalidate.
 	const mode = Object.assign(Object.create(InteractiveMode.prototype), {
 		extensionDialogs: [],
 		extensionSelector: undefined,
 		activeSelectorDispose: undefined,
 		activeSelectorToken: undefined,
-		editor: {},
+		editor: { invalidate() {} },
 		editorContainer: { clear() { added.length = 0; }, addChild(component) { added.push(component); } },
 		ui: { setFocus() {}, requestRender() {} },
 		programStatus: { setBlocked: (key, value) => blocked.push([key, value]) },

@@ -63,6 +63,7 @@ OpenAI's Sign in with ChatGPT docs ([errors and recovery](https://developers.ope
 4. If the error comes from a meter the footer doesn't show (such as Subscription Sharing), the footer and the auto-resume time measure different things. Don't wire one into the other without observing when the limit actually clears.
 
 ## Notes / gotchas
+- Pi 1.11.0 calls `invalidate()` on whatever it puts in the editor slot: the top extension dialog or, with none, the editor (`showTopExtensionDialog`). In tests that mock Pi's interactive mode, the fake editor and any fake dialog component must provide `invalidate()`.
 - `CODEX_HOME` overrides `~/.codex` for the optional CLI credential. Verify that CLI and Pi sign-ins use the same account; automatic account matching is not established.
 - A CLI login kept in the OS credential store (`cli_auth_credentials_store` = `keyring`, or `auto` with a store available) has no `auth.json` and is reported as missing.
 - Ordinary OpenAI API-key configurations do not read CLI credentials or send quota requests.

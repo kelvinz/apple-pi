@@ -27,12 +27,12 @@ Do these steps in order on each computer. Pi loads the repository in place: `pi 
 
 ### 1. Check the requirements
 
-You need Git, Node.js 22.19 or later, pnpm, and `@earendil-works/pi-coding-agent`. The tests run against Pi 1.10.0. Pi supplies the runtime dependencies, including the `registerToolRenderer` API for tool titles. No build step is needed.
+You need Git, Node.js 22.19 or later, pnpm, and `@earendil-works/pi-coding-agent`. The tests use your installed version of Pi. Pi supplies the runtime dependencies, including the `registerToolRenderer` API for tool titles. No build step is needed.
 
-Run `pi --version`. If Pi is missing, install the tested version:
+Run `pi --version`. If Pi is missing, install it:
 
 ```bash
-pnpm add -g @earendil-works/pi-coding-agent@1.10.0
+pnpm add -g @earendil-works/pi-coding-agent
 ```
 
 ### 2. Clone the repository
